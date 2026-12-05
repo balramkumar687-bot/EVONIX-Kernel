@@ -1,3 +1,73 @@
+name: Build Rodin Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_name:
+        description: 'Apna custom kernel naam (bina space ke, jaise Balram-V1)'
+        required: true
+        default: 'Balram-V1'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
+          docker image prune -af || true
+          df -h
+
+      - name: Install build tools and repo
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl python3 zip unzip bc bison flex libssl-dev libelf-dev cpio lz4 zstd aria2
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod +x /usr/local/bin/repo
+
+      - name: Checkout EVONIX Rootless (hyperos/normal)
+        uses: actions/checkout@v4
+        with:
+          repository: NEESCHAL-3/EVONIX-Kernel
+          ref: hyperos/normal
+          path: evonix-src
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Set custom kernel name
+        env:
+          KNAME: ${{ inputs.kernel_name }}
+        run: |
+          SAFE_NAME=$(echo "$KNAME" | tr -cd 'A-Za-z0-9._-')
+          sed -i "s/^EXTRAVERSION[[:space:]]*=.*/EXTRAVERSION = -${SAFE_NAME}/" "$GITHUB_WORKSPACE/evonix-src/Makefile"
+          grep "^EXTRAVERSION" "$GITHUB_WORKSPACE/evonix-src/Makefile"
+
+      - name: Sync Android 15 Kleaf workspace
+        run: |
+          git config --global user.name "balramkumar687-bot"
+          git config --global user.email "balramkumar687-bot@users.noreply.github.com"
+          mkdir -p "$HOME/evonix-workspace"
+          cd "$HOME/evonix-workspace"
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android15-6.6 --depth=1
+          repo sync -c --no-tags --no-clone-bundle -j"$(nproc)"
+          rm -rf .repo
+          rm -rf common
+          mv "$GITHUB_WORKSPACE/evonix-src" "$HOME/evonix-workspace/common"
+          df -h
+
+      - name: Setup Clang 23 toolchain
+        run: |
+          cd "$HOME/evonix-workspace/common"
+          chmod +x setup-clang23.sh
+          ./setup-clang23.sh
+
+      - name: Build EVONIX kernel
+        run: |
+          cd "$HOME/evonix-workspace/common"
+          chmod +x build-evonix.sh
+          EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out"
+
       - name: Package flashable AnyKernel3 zip
         env:
           KNAME: ${{ inputs.kernel_name }}
@@ -26,4 +96,12 @@
           cd "$GITHUB_WORKSPACE/AnyKernel3"
           rm -rf .git .github README.md
           zip -r9 "$GITHUB_WORKSPACE/${SAFE_NAME}-Rodin-Rootless.zip" .
-          
+
+      - name: Upload kernel zip and Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: EVONIX-Rodin-Rootless
+          path: |
+            *-Rodin-Rootless.zip
+            out/Image
+            
