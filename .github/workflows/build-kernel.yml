@@ -43,6 +43,43 @@ jobs:
           sed -i "s/^EXTRAVERSION[[:space:]]*=.*/EXTRAVERSION = -${SAFE_NAME}/" "$GITHUB_WORKSPACE/evonix-src/Makefile"
           grep "^EXTRAVERSION" "$GITHUB_WORKSPACE/evonix-src/Makefile"
 
+      - name: Add extra Rodin config features
+        run: |
+          CFG="$GITHUB_WORKSPACE/evonix-src/arch/arm64/configs/evonix.config"
+          cat << 'EOF' >> "$CFG"
+
+          # Extra Network (TCP BBR + Anti-Bufferbloat FQ_CODEL)
+          CONFIG_TCP_CONG_ADVANCED=y
+          CONFIG_TCP_CONG_BBR=y
+          CONFIG_DEFAULT_BBR=y
+          CONFIG_DEFAULT_TCP_CONG="bbr"
+          CONFIG_NET_SCH_FQ=y
+          CONFIG_NET_SCH_FQ_CODEL=y
+
+          # Smooth Multitasking (Multi-Gen LRU)
+          CONFIG_LRU_GEN=y
+          CONFIG_LRU_GEN_ENABLED=y
+
+          # Fast ZRAM Compression Support
+          CONFIG_CRYPTO_LZ4=y
+          CONFIG_CRYPTO_ZSTD=y
+
+          # Extra USB OTG Storage (exFAT + NTFS3)
+          CONFIG_EXFAT_FS=y
+          CONFIG_NTFS3_FS=y
+
+          # Extra Gamepad Controllers
+          CONFIG_HID_SONY=y
+          CONFIG_HID_PLAYSTATION=y
+          CONFIG_HID_MICROSOFT=y
+          CONFIG_HID_NINTENDO=y
+          CONFIG_JOYSTICK_XPAD=y
+
+          # Extra VPN (WireGuard)
+          CONFIG_WIREGUARD=y
+          EOF
+          tail -n 30 "$CFG"
+
       - name: Sync Android 15 Kleaf workspace
         run: |
           git config --global user.name "balramkumar687-bot"
