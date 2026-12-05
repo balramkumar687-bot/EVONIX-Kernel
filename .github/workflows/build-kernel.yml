@@ -2,6 +2,11 @@ name: Build Rodin Kernel
 
 on:
   workflow_dispatch:
+    inputs:
+      kernel_name:
+        description: 'Apna custom kernel naam (bina space ke, jaise Balram-V1)'
+        required: true
+        default: 'Balram-V1'
 
 jobs:
   build:
@@ -21,12 +26,22 @@ jobs:
           sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
           sudo chmod +x /usr/local/bin/repo
 
-      - name: Checkout EVONIX kernel source
+      - name: Checkout EVONIX Rootless (hyperos/normal)
         uses: actions/checkout@v4
         with:
+          repository: NEESCHAL-3/EVONIX-Kernel
+          ref: hyperos/normal
           path: evonix-src
           fetch-depth: 1
           submodules: recursive
+
+      - name: Set custom kernel name
+        env:
+          KNAME: ${{ inputs.kernel_name }}
+        run: |
+          SAFE_NAME=$(echo "$KNAME" | tr -cd 'A-Za-z0-9._-')
+          sed -i "s/^EXTRAVERSION[[:space:]]*=.*/EXTRAVERSION = -${SAFE_NAME}/" "$GITHUB_WORKSPACE/evonix-src/Makefile"
+          grep "^EXTRAVERSION" "$GITHUB_WORKSPACE/evonix-src/Makefile"
 
       - name: Sync Android 15 Kleaf workspace
         run: |
@@ -54,12 +69,15 @@ jobs:
           EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out"
 
       - name: Package flashable AnyKernel3 zip
+        env:
+          KNAME: ${{ inputs.kernel_name }}
         run: |
+          SAFE_NAME=$(echo "$KNAME" | tr -cd 'A-Za-z0-9._-')
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$GITHUB_WORKSPACE/AnyKernel3"
           cp "$GITHUB_WORKSPACE/out/Image" "$GITHUB_WORKSPACE/AnyKernel3/Image"
-          cat << 'EOF' > "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
+          cat << EOF > "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
           properties() { '
-          kernel.string=EVONIX Custom Kernel (rodin)
+          kernel.string=${SAFE_NAME} Rootless Kernel (rodin)
           do.devicecheck=0
           do.modules=0
           do.systemless=1
@@ -76,13 +94,13 @@ jobs:
           EOF
           cd "$GITHUB_WORKSPACE/AnyKernel3"
           rm -rf .git .github README.md
-          zip -r9 "$GITHUB_WORKSPACE/EVONIX-Rodin-Kernel.zip" .
+          zip -r9 "$GITHUB_WORKSPACE/${SAFE_NAME}-Rodin-Rootless.zip" .
 
       - name: Upload kernel zip and Image
         uses: actions/upload-artifact@v4
         with:
-          name: EVONIX-Rodin-Kernel
+          name: EVONIX-Rodin-Rootless
           path: |
-            EVONIX-Rodin-Kernel.zip
+            *-Rodin-Rootless.zip
             out/Image
             
