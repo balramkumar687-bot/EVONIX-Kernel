@@ -22,7 +22,7 @@ jobs:
       - name: Install build tools and repo
         run: |
           sudo apt-get update
-          sudo apt-get install -y git curl python3 zip unzip bc bison flex libssl-dev libelf-dev cpio lz4 zstd aria2
+          sudo apt-get install -y git curl python3 zip unzip bc bison flex libssl-dev libelf-dev cpio lz4 zstd aria2 file
           sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
           sudo chmod +x /usr/local/bin/repo
 
@@ -62,46 +62,219 @@ jobs:
           chmod +x setup-clang23.sh
           ./setup-clang23.sh
 
-      - name: Build EVONIX kernel
+      - name: Configure and Build EVONIX kernel
         run: |
           cd "$HOME/evonix-workspace/common"
           chmod +x build-evonix.sh
-          EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out"
 
-      - name: Package flashable AnyKernel3 zip
+          CFG="arch/arm64/configs/evonix.config"
+          if [ ! -f "$CFG" ]; then
+            CFG=$(find arch/arm64/configs -maxdepth 1 \( -name "*evonix*" -o -name "gki_defconfig" \) | head -n 1)
+          fi
+          echo "Using config file: $CFG"
+          cp "$CFG" "${CFG}.orig"
+
+          apply_full_tweaks() {
+            cp "${CFG}.orig" "$CFG"
+            sed -i '/CONFIG_DEFAULT_CUBIC/d; /CONFIG_DEFAULT_BBR/d; /CONFIG_DEFAULT_TCP_CONG/d' "$CFG"
+            printf '%s\n' \
+              '' \
+              'CONFIG_TCP_CONG_ADVANCED=y' \
+              'CONFIG_TCP_CONG_BBR=y' \
+              'CONFIG_DEFAULT_BBR=y' \
+              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
+              'CONFIG_NET_SCH_FQ=y' \
+              'CONFIG_NET_SCH_FQ_CODEL=y' \
+              'CONFIG_LRU_GEN=y' \
+              'CONFIG_LRU_GEN_ENABLED=y' \
+              'CONFIG_CRYPTO_LZ4=y' \
+              'CONFIG_CRYPTO_ZSTD=y' \
+              'CONFIG_EXFAT_FS=y' \
+              'CONFIG_NTFS3_FS=y' \
+              'CONFIG_INPUT_JOYSTICK=y' \
+              'CONFIG_NEW_LEDS=y' \
+              'CONFIG_LEDS_CLASS=y' \
+              'CONFIG_LEDS_CLASS_MULTICOLOR=y' \
+              'CONFIG_HID_SONY=y' \
+              'CONFIG_HID_PLAYSTATION=y' \
+              'CONFIG_HID_MICROSOFT=y' \
+              'CONFIG_HID_NINTENDO=y' \
+              'CONFIG_JOYSTICK_XPAD=y' \
+              'CONFIG_WIREGUARD=y' >> "$CFG"
+          }
+
+          apply_safe_tweaks() {
+            cp "${CFG}.orig" "$CFG"
+            sed -i '/CONFIG_DEFAULT_CUBIC/d; /CONFIG_DEFAULT_BBR/d; /CONFIG_DEFAULT_TCP_CONG/d' "$CFG"
+            printf '%s\n' \
+              '' \
+              'CONFIG_TCP_CONG_ADVANCED=y' \
+              'CONFIG_TCP_CONG_BBR=y' \
+              'CONFIG_DEFAULT_BBR=y' \
+              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
+              'CONFIG_NET_SCH_FQ=y' \
+              'CONFIG_NET_SCH_FQ_CODEL=y' \
+              'CONFIG_LRU_GEN=y' \
+              'CONFIG_LRU_GEN_ENABLED=y' \
+              'CONFIG_CRYPTO_LZ4=y' \
+              'CONFIG_CRYPTO_ZSTD=y' \
+              'CONFIG_EXFAT_FS=y' \
+              'CONFIG_WIREGUARD=y' >> "$CFG"
+          }
+
+          echo "=== Attempt 1: Full Tweaks (BBR, FQ_CODEL, MGLRU, LZ4/ZSTD, exFAT, NTFS3, Gamepads, WireGuard) ==="
+          apply_full_tweaks
+          rm -rf "$GITHUB_WORKSPACE/out"
+          if EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out" && [ -f "$GITHUB_WORKSPACE/out/Image" ]; then
+            echo "Profile: Full Tweaks (BBR+FQ_CODEL+MGLRU+NTFS3+Gamepads+WireGuard)" > "$GITHUB_WORKSPACE/out/build-info.txt"
+          else
+            echo "=== Attempt 1 rejected by Kleaf; Attempt 2: GKI-Safe Tweaks ==="
+            apply_safe_tweaks
+            rm -rf "$GITHUB_WORKSPACE/out"
+            if EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out" && [ -f "$GITHUB_WORKSPACE/out/Image" ]; then
+              echo "Profile: GKI-Safe Tweaks (BBR+FQ_CODEL+MGLRU+exFAT+WireGuard)" > "$GITHUB_WORKSPACE/out/build-info.txt"
+            else
+              echo "=== Attempt 2 rejected by Kleaf; Attempt 3: Clean EVONIX Rootless Base ==="
+              cp "${CFG}.orig" "$CFG"
+              rm -rf "$GITHUB_WORKSPACE/out"
+              EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out"
+              [ -f "$GITHUB_WORKSPACE/out/Image" ]
+              echo "Profile: Clean EVONIX Rootless Base" > "$GITHUB_WORKSPACE/out/build-info.txt"
+            fi
+          fi
+          cat "$GITHUB_WORKSPACE/out/build-info.txt"
+
+      - name: Package 64-bit OrangeFox flashable zip
         env:
           KNAME: ${{ inputs.kernel_name }}
         run: |
           SAFE_NAME=$(echo "$KNAME" | tr -cd 'A-Za-z0-9._-')
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$GITHUB_WORKSPACE/AnyKernel3"
-          cp "$GITHUB_WORKSPACE/out/Image" "$GITHUB_WORKSPACE/AnyKernel3/Image"
-          chmod -R 755 "$GITHUB_WORKSPACE/AnyKernel3/tools"
-          cat << EOF > "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
-          properties() { '
-          kernel.string=${SAFE_NAME} Rootless Kernel (rodin)
-          do.devicecheck=0
-          do.modules=0
-          do.systemless=1
-          do.cleanup=1
-          do.cleanuponabort=0
-          '; }
-          BLOCK=auto;
-          IS_SLOT_DEVICE=auto;
-          RAMDISK_COMPRESSION=auto;
-          PATCH_VBMETA_FLAG=auto;
-          . tools/ak3-core.sh;
-          split_boot;
-          flash_boot;
-          EOF
-          cd "$GITHUB_WORKSPACE/AnyKernel3"
-          rm -rf .git .github README.md
-          zip -r9 "$GITHUB_WORKSPACE/${SAFE_NAME}-Rodin-Rootless.zip" .
+          FLASHER="$GITHUB_WORKSPACE/flasher"
+          mkdir -p "$FLASHER/META-INF/com/google/android"
+
+          MAGISK_APK_URL=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
+            | python3 -c "import sys, json; assets=json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if a['name'].endswith('.apk')))")
+          curl -fsSL -L "$MAGISK_APK_URL" -o "$GITHUB_WORKSPACE/magisk.apk"
+          unzip -p "$GITHUB_WORKSPACE/magisk.apk" lib/arm64-v8a/libmagiskboot.so > "$FLASHER/magiskboot"
+          chmod 755 "$FLASHER/magiskboot"
+          file "$FLASHER/magiskboot" | grep -qi "aarch64"
+
+          cp "$GITHUB_WORKSPACE/out/Image" "$FLASHER/Image"
+          cp "$GITHUB_WORKSPACE/out/build-info.txt" "$FLASHER/build-info.txt"
+
+          echo "# Dummy file; update-binary is a shell script." > "$FLASHER/META-INF/com/google/android/updater-script"
+
+          cat << 'FLASHER_EOF' > "$FLASHER/META-INF/com/google/android/update-binary"
+          #!/sbin/sh
+          OUTFD="$2"
+          ZIPFILE="$3"
+
+          ui_print() {
+            echo "ui_print $1" >> "/proc/self/fd/$OUTFD"
+            echo "ui_print" >> "/proc/self/fd/$OUTFD"
+          }
+
+          abort() {
+            ui_print "ERROR: $1"
+            rm -rf "$WORKDIR"
+            exit 1
+          }
+
+          WORKDIR="/tmp/kflash"
+          rm -rf "$WORKDIR"
+          mkdir -p "$WORKDIR" || abort "Failed to create $WORKDIR"
+
+          ui_print "========================================="
+          ui_print "  __KNAME__ 64-bit Rootless Kernel (rodin)"
+          ui_print "========================================="
+
+          ui_print "- Extracting 64-bit magiskboot & Image..."
+          unzip -o "$ZIPFILE" "Image" "magiskboot" "build-info.txt" -d "$WORKDIR" >/dev/null 2>&1 || abort "Unzip failed"
+          chmod 755 "$WORKDIR/magiskboot"
+
+          if [ -f "$WORKDIR/build-info.txt" ]; then
+            while IFS= read -r line; do
+              ui_print "  $line"
+            done < "$WORKDIR/build-info.txt"
+          fi
+
+          MAGISKBOOT="$WORKDIR/magiskboot"
+          if ! "$MAGISKBOOT" --help >/dev/null 2>&1; then
+            for mb in /sbin/magiskboot /system/bin/magiskboot /vendor/bin/magiskboot; do
+              if [ -x "$mb" ]; then
+                MAGISKBOOT="$mb"
+                break
+              fi
+            done
+          fi
+
+          SLOT=$(getprop ro.boot.slot_suffix 2>/dev/null)
+          if [ -z "$SLOT" ]; then
+            SLOT=$(sed -n 's/.*androidboot\.slot_suffix=\([^ ]*\).*/\1/p' /proc/cmdline 2>/dev/null)
+          fi
+          case "$SLOT" in
+            a) SLOT="_a" ;;
+            b) SLOT="_b" ;;
+          esac
+          ui_print "- Active boot slot: ${SLOT:-none}"
+
+          BOOT_DEV=""
+          for candidate in \
+            "/dev/block/by-name/boot${SLOT}" \
+            "/dev/block/bootdevice/by-name/boot${SLOT}" \
+            "/dev/block/platform/bootdevice/by-name/boot${SLOT}" \
+            /dev/block/platform/*/by-name/boot${SLOT}; do
+            if [ -e "$candidate" ]; then
+              BOOT_DEV="$candidate"
+              break
+            fi
+          done
+          [ -n "$BOOT_DEV" ] || abort "Boot partition not found for slot ${SLOT}"
+          ui_print "- Target partition: $BOOT_DEV"
+
+          ui_print "- Reading current boot partition..."
+          dd if="$BOOT_DEV" of="$WORKDIR/boot.img" bs=4096 2>/dev/null || abort "Failed to read boot partition"
+
+          cd "$WORKDIR" || abort "cd failed"
+          ui_print "- Unpacking boot.img (64-bit)..."
+          if ! "$MAGISKBOOT" unpack boot.img >"$WORKDIR/mb.log" 2>&1; then
+            while IFS= read -r l; do ui_print "  $l"; done < "$WORKDIR/mb.log"
+            abort "magiskboot unpack failed"
+          fi
+
+          ui_print "- Swapping kernel with __KNAME__ Image..."
+          cp -f "$WORKDIR/Image" "$WORKDIR/kernel" || abort "Failed to replace kernel"
+
+          ui_print "- Repacking boot image..."
+          if ! "$MAGISKBOOT" repack boot.img new-boot.img >"$WORKDIR/mb.log" 2>&1; then
+            while IFS= read -r l; do ui_print "  $l"; done < "$WORKDIR/mb.log"
+            abort "magiskboot repack failed"
+          fi
+          [ -s "$WORKDIR/new-boot.img" ] || abort "new-boot.img is empty"
+
+          ui_print "- Flashing new boot image..."
+          dd if="$WORKDIR/new-boot.img" of="$BOOT_DEV" bs=4096 2>/dev/null || abort "Failed to write boot partition"
+          sync
+
+          cd /
+          rm -rf "$WORKDIR"
+          ui_print "========================================="
+          ui_print "  Done! Reboot system to use __KNAME__."
+          ui_print "========================================="
+          exit 0
+          FLASHER_EOF
+
+          sed -i "s/__KNAME__/${SAFE_NAME}/g" "$FLASHER/META-INF/com/google/android/update-binary"
+          chmod 755 "$FLASHER/META-INF/com/google/android/update-binary"
+
+          cd "$FLASHER"
+          zip -r9 "$GITHUB_WORKSPACE/${SAFE_NAME}-Rodin-Rootless-64bit.zip" .
 
       - name: Upload kernel zip and Image
         uses: actions/upload-artifact@v4
         with:
-          name: EVONIX-Rodin-Rootless
+          name: EVONIX-Rodin-Rootless-64bit
           path: |
-            *-Rodin-Rootless.zip
+            *-Rodin-Rootless-64bit.zip
             out/Image
-            
+            out/build-info.txt
