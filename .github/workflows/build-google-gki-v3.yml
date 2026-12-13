@@ -1,0 +1,497 @@
+name: Build Google Latest GKI V3 (Rodin)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_name:
+        description: 'Apna custom kernel naam (bina space ke, jaise Balram-GKI-V3)'
+        required: true
+        default: 'Balram-GKI-V3'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune -af || true
+          df -h
+
+      - name: Install build tools and repo
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl python3 zip unzip bc bison flex libssl-dev libelf-dev cpio file rsync
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod +x /usr/local/bin/repo
+
+      - name: Sync Google Latest Android 15 GKI 6.6 workspace
+        run: |
+          git config --global user.name "balramkumar687-bot"
+          git config --global user.email "balramkumar687-bot@users.noreply.github.com"
+          mkdir -p "$HOME/gki-workspace"
+          cd "$HOME/gki-workspace"
+
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android15-6.6 --depth=1
+          repo sync -c --no-tags --no-clone-bundle --optimized-fetch -j"$(nproc)"
+
+          GKI_SHA=$(git -C common rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
+          GKI_DATE=$(git -C common log -1 --format=%cs 2>/dev/null || echo "unknown")
+          GKI_VER=$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{printf "%s.%s.%s", v, p, s}' common/Makefile)
+          echo "GKI_SHA=${GKI_SHA}" >> "$GITHUB_ENV"
+          echo "GKI_DATE=${GKI_DATE}" >> "$GITHUB_ENV"
+          echo "GKI_VER=${GKI_VER}" >> "$GITHUB_ENV"
+          echo "Synced Google GKI Linux ${GKI_VER} (${GKI_SHA}, ${GKI_DATE})"
+
+          # Reclaim disk space and remove dangling .git symlinks before Bazel runs
+          rm -rf .repo
+          find "$HOME/gki-workspace" -maxdepth 4 -name ".git" -type l -delete
+          df -h
+
+      - name: Configure and Build Google Latest GKI (V3 Rootless with Fallback)
+        run: |
+          cd "$HOME/gki-workspace"
+          CFG="common/arch/arm64/configs/gki_defconfig"
+          [ -f "$CFG" ] || { echo "ERROR: $CFG not found"; exit 1; }
+          cp "$CFG" "${CFG}.orig"
+
+          # Backup Kleaf build files that may enforce strict defconfig matching
+          python3 - << 'PYDEF'
+          import glob, os, shutil
+
+          candidates = [
+              "common/BUILD.bazel",
+              "build/kernel/kleaf/common_kernels.bzl",
+              "build/kernel/kleaf/impl/common_kernels.bzl",
+          ] + glob.glob("common/build.config*")
+
+          for path in candidates:
+              if os.path.isfile(path) and not os.path.exists(path + ".orig"):
+                  shutil.copy2(path, path + ".orig")
+          PYDEF
+
+          disable_defconfig_check() {
+            python3 - << 'PYDIS'
+          import glob, os, re
+
+          bzl_files = [
+              "common/BUILD.bazel",
+              "build/kernel/kleaf/common_kernels.bzl",
+              "build/kernel/kleaf/impl/common_kernels.bzl",
+          ]
+          for path in bzl_files:
+              if not os.path.isfile(path):
+                  continue
+              with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                  text = fh.read()
+              new_text = re.sub(
+                  r'(check_defconfig\s*=\s*)"(?:match|minimized)"',
+                  r'\1"disabled"',
+                  text,
+              )
+              if new_text != text:
+                  with open(path, "w", encoding="utf-8") as fh:
+                      fh.write(new_text)
+                  print("Disabled check_defconfig in:", path)
+
+          for path in glob.glob("common/build.config*"):
+              if not os.path.isfile(path) or path.endswith(".orig"):
+                  continue
+              with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                  text = fh.read()
+              new_text = re.sub(
+                  r'^(\s*POST_DEFCONFIG_CMDS\s*=.*check_defconfig.*)$',
+                  r'# \1',
+                  text,
+                  flags=re.MULTILINE,
+              )
+              if new_text != text:
+                  with open(path, "w", encoding="utf-8") as fh:
+                      fh.write(new_text)
+                  print("Commented check_defconfig in:", path)
+          PYDIS
+          }
+
+          restore_build_files() {
+            python3 - << 'PYRES'
+          import glob, os, shutil
+
+          candidates = [
+              "common/BUILD.bazel",
+              "build/kernel/kleaf/common_kernels.bzl",
+              "build/kernel/kleaf/impl/common_kernels.bzl",
+          ] + glob.glob("common/build.config*")
+
+          for path in candidates:
+              orig = path + ".orig"
+              if os.path.isfile(orig):
+                  shutil.copy2(orig, path)
+          PYRES
+          }
+
+          BBR_VER="BBRv1 (Google Android 15 6.6)"
+          if [ -f "common/net/ipv4/tcp_bbr.c" ]; then
+            if grep -qiE "bbr_v3|BBR_VERSION.*3|bbr_fast_path|bbr_ecn_thresh" common/net/ipv4/tcp_bbr.c; then
+              BBR_VER="BBRv3 (upstream Google source)"
+            elif grep -qiE "bbr_v2|BBR_VERSION.*2" common/net/ipv4/tcp_bbr.c; then
+              BBR_VER="BBRv2 (upstream Google source)"
+            fi
+          fi
+          echo "Detected BBR source: $BBR_VER"
+
+          for f in common/net/ipv4/tcp_ipv4.c common/mm/vmscan.c common/mm/page-writeback.c; do
+            if [ -f "$f" ]; then
+              cp "$f" "${f}.orig"
+            fi
+          done
+
+          revert_c_patches() {
+            for f in common/net/ipv4/tcp_ipv4.c common/mm/vmscan.c common/mm/page-writeback.c; do
+              if [ -f "${f}.orig" ]; then
+                cp "${f}.orig" "$f"
+              fi
+            done
+          }
+
+          apply_c_sysctl_defaults() {
+            revert_c_patches
+            python3 - << 'PYEOF'
+          import os, re
+
+          applied = []
+
+          def patch_file(path, rules):
+              if not os.path.exists(path):
+                  return
+              with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                  text = fh.read()
+              orig = text
+              for label, pattern, repl in rules:
+                  new_text, count = re.subn(pattern, repl, text, count=1)
+                  if count > 0:
+                      text = new_text
+                      applied.append(label)
+              if text != orig:
+                  with open(path, "w", encoding="utf-8") as fh:
+                      fh.write(text)
+
+          patch_file("common/net/ipv4/tcp_ipv4.c", [
+              ("tcp_fastopen=3",
+               r"(net->ipv4\.sysctl_tcp_fastopen\s*=\s*)TFO_CLIENT_ENABLE(\s*;)",
+               r"\g<1>TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE\g<2>"),
+              ("tcp_slow_start_after_idle=0",
+               r"(net->ipv4\.sysctl_tcp_slow_start_after_idle\s*=\s*)1(\s*;)",
+               r"\g<1>0\g<2>"),
+              ("tcp_notsent_lowat=131072",
+               r"(net->ipv4\.sysctl_tcp_notsent_lowat\s*=\s*)UINT_MAX(\s*;)",
+               r"\g<1>131072\g<2>"),
+              ("tcp_mtu_probing=1",
+               r"(net->ipv4\.sysctl_tcp_mtu_probing\s*=\s*)0(\s*;)",
+               r"\g<1>1\g<2>"),
+          ])
+
+          patch_file("common/mm/vmscan.c", [
+              ("vfs_cache_pressure=60",
+               r"(int\s+sysctl_vfs_cache_pressure\s*=\s*)100(\s*;)",
+               r"\g<1>60\g<2>"),
+          ])
+
+          patch_file("common/mm/page-writeback.c", [
+              ("dirty_background_ratio=5",
+               r"(int\s+dirty_background_ratio\s*=\s*)10(\s*;)",
+               r"\g<1>5\g<2>"),
+              ("vm_dirty_ratio=15",
+               r"(int\s+vm_dirty_ratio\s*=\s*)20(\s*;)",
+               r"\g<1>15\g<2>"),
+          ])
+
+          summary = ", ".join(applied) if applied else "None matched"
+          with open("/tmp/c-patches.txt", "w", encoding="utf-8") as out:
+              out.write(summary)
+          print("Applied KMI-safe C sysctl defaults:", summary)
+          PYEOF
+          }
+
+          apply_kconfig_lines() {
+            cp "${CFG}.orig" "$CFG"
+            sed -i \
+              '/CONFIG_DEFAULT_CUBIC/d; /CONFIG_DEFAULT_BBR/d; /CONFIG_DEFAULT_TCP_CONG/d; /CONFIG_NET_SCH_DEFAULT/d; /CONFIG_DEFAULT_FQ/d; /CONFIG_DEFAULT_FQ_CODEL/d; /CONFIG_DEFAULT_NET_SCH/d; /CONFIG_WQ_POWER_EFFICIENT_DEFAULT/d' \
+              "$CFG"
+            for entry in "$@"; do
+              key="${entry%%=*}"
+              sed -i "/^${key}=/d; /^# ${key} is not set$/d" "$CFG"
+              printf '%s\n' "$entry" >> "$CFG"
+            done
+          }
+
+          apply_v3_full_kconfig() {
+            apply_kconfig_lines \
+              'CONFIG_TCP_CONG_ADVANCED=y' \
+              'CONFIG_TCP_CONG_BBR=y' \
+              'CONFIG_DEFAULT_BBR=y' \
+              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
+              'CONFIG_NET_SCH_FQ=y' \
+              'CONFIG_NET_SCH_FQ_CODEL=y' \
+              'CONFIG_NET_SCH_CAKE=y' \
+              'CONFIG_NET_SCH_DEFAULT=y' \
+              'CONFIG_DEFAULT_FQ=y' \
+              'CONFIG_DEFAULT_NET_SCH="fq"' \
+              'CONFIG_LRU_GEN=y' \
+              'CONFIG_LRU_GEN_ENABLED=y' \
+              'CONFIG_CRYPTO_LZ4=y' \
+              'CONFIG_CRYPTO_ZSTD=y' \
+              'CONFIG_ZRAM_MULTI_COMP=y' \
+              'CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y' \
+              'CONFIG_CPU_IDLE_GOV_TEO=y' \
+              'CONFIG_MQ_IOSCHED_KYBER=y' \
+              'CONFIG_F2FS_FS_COMPRESSION=y' \
+              'CONFIG_F2FS_FS_LZ4=y' \
+              'CONFIG_F2FS_FS_ZSTD=y' \
+              'CONFIG_EXFAT_FS=y' \
+              'CONFIG_NTFS3_FS=y' \
+              'CONFIG_USB_RTL8152=y' \
+              'CONFIG_USB_NET_AX88179_178A=y' \
+              'CONFIG_SND_USB_AUDIO=y' \
+              'CONFIG_MEDIA_USB_SUPPORT=y' \
+              'CONFIG_USB_VIDEO_CLASS=y' \
+              'CONFIG_USB_SERIAL=y' \
+              'CONFIG_USB_SERIAL_CH341=y' \
+              'CONFIG_USB_SERIAL_CP210X=y' \
+              'CONFIG_USB_SERIAL_FTDI_SIO=y' \
+              'CONFIG_INPUT_JOYSTICK=y' \
+              'CONFIG_NEW_LEDS=y' \
+              'CONFIG_LEDS_CLASS=y' \
+              'CONFIG_LEDS_CLASS_MULTICOLOR=y' \
+              'CONFIG_HID_SONY=y' \
+              'CONFIG_HID_PLAYSTATION=y' \
+              'CONFIG_HID_MICROSOFT=y' \
+              'CONFIG_HID_NINTENDO=y' \
+              'CONFIG_JOYSTICK_XPAD=y' \
+              'CONFIG_WIREGUARD=y'
+          }
+
+          apply_v2_full_kconfig() {
+            apply_kconfig_lines \
+              'CONFIG_TCP_CONG_ADVANCED=y' \
+              'CONFIG_TCP_CONG_BBR=y' \
+              'CONFIG_DEFAULT_BBR=y' \
+              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
+              'CONFIG_NET_SCH_FQ=y' \
+              'CONFIG_NET_SCH_FQ_CODEL=y' \
+              'CONFIG_NET_SCH_DEFAULT=y' \
+              'CONFIG_DEFAULT_FQ=y' \
+              'CONFIG_DEFAULT_NET_SCH="fq"' \
+              'CONFIG_LRU_GEN=y' \
+              'CONFIG_LRU_GEN_ENABLED=y' \
+              'CONFIG_CRYPTO_LZ4=y' \
+              'CONFIG_CRYPTO_ZSTD=y' \
+              'CONFIG_ZRAM_MULTI_COMP=y' \
+              'CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y' \
+              'CONFIG_CPU_IDLE_GOV_TEO=y' \
+              'CONFIG_MQ_IOSCHED_KYBER=y' \
+              'CONFIG_EXFAT_FS=y' \
+              'CONFIG_NTFS3_FS=y' \
+              'CONFIG_USB_RTL8152=y' \
+              'CONFIG_USB_NET_AX88179_178A=y' \
+              'CONFIG_INPUT_JOYSTICK=y' \
+              'CONFIG_NEW_LEDS=y' \
+              'CONFIG_LEDS_CLASS=y' \
+              'CONFIG_LEDS_CLASS_MULTICOLOR=y' \
+              'CONFIG_HID_SONY=y' \
+              'CONFIG_HID_PLAYSTATION=y' \
+              'CONFIG_HID_MICROSOFT=y' \
+              'CONFIG_HID_NINTENDO=y' \
+              'CONFIG_JOYSTICK_XPAD=y' \
+              'CONFIG_WIREGUARD=y'
+          }
+
+          apply_gki_safe_kconfig() {
+            apply_kconfig_lines \
+              'CONFIG_TCP_CONG_ADVANCED=y' \
+              'CONFIG_TCP_CONG_BBR=y' \
+              'CONFIG_DEFAULT_BBR=y' \
+              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
+              'CONFIG_NET_SCH_FQ=y' \
+              'CONFIG_NET_SCH_FQ_CODEL=y' \
+              'CONFIG_LRU_GEN=y' \
+              'CONFIG_LRU_GEN_ENABLED=y' \
+              'CONFIG_CRYPTO_LZ4=y' \
+              'CONFIG_CRYPTO_ZSTD=y' \
+              'CONFIG_EXFAT_FS=y' \
+              'CONFIG_WIREGUARD=y'
+          }
+
+          run_kleaf_build() {
+            rm -rf "$GITHUB_WORKSPACE/out"
+            mkdir -p "$GITHUB_WORKSPACE/out"
+            tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/out"
+            [ -f "$GITHUB_WORKSPACE/out/Image" ]
+          }
+
+          write_build_info() {
+            PROFILE_NAME="$1"
+            CPATCH_INFO="$2"
+            UNAME_STR=$(strings "$GITHUB_WORKSPACE/out/Image" 2>/dev/null | grep -m1 "^Linux version " || echo "Unknown")
+            {
+              echo "Base: Google Official common-android15-6.6"
+              echo "Linux Version: ${GKI_VER} (commit ${GKI_SHA}, ${GKI_DATE})"
+              echo "Image Banner: ${UNAME_STR}"
+              echo "Profile: ${PROFILE_NAME}"
+              echo "BBR Source: ${BBR_VER}"
+              echo "Rootless Sysctl Defaults: ${CPATCH_INFO}"
+            } > "$GITHUB_WORKSPACE/out/build-info.txt"
+          }
+
+          disable_defconfig_check
+
+          echo "=== Attempt 1: Google GKI V3 Ultimate (C-Sysctl + V3 Full Kconfig) ==="
+          apply_c_sysctl_defaults
+          CPATCHES=$(cat /tmp/c-patches.txt 2>/dev/null || echo "None")
+          apply_v3_full_kconfig
+          if run_kleaf_build; then
+            write_build_info "Google GKI V3 Ultimate (C-Sysctl + BBR/FQ/CAKE + MGLRU/ZRAM + TEO/Kyber + F2FS-Comp + USB-LAN/DAC/UVC/Serial)" "$CPATCHES"
+          else
+            echo "=== Attempt 1 failed; Attempt 2: Google GKI V3 Core (C-Sysctl + V2 Proven Kconfig) ==="
+            apply_v2_full_kconfig
+            if run_kleaf_build; then
+              write_build_info "Google GKI V3 Core (C-Sysctl + V2 Full Kconfig)" "$CPATCHES"
+            else
+              echo "=== Attempt 2 failed; Attempt 3: Google GKI-Safe Tweaks (Clean C) ==="
+              revert_c_patches
+              apply_gki_safe_kconfig
+              if run_kleaf_build; then
+                write_build_info "Google GKI-Safe Tweaks (BBR+FQ_CODEL+MGLRU+exFAT+WireGuard)" "Reverted (Stock)"
+              else
+                echo "=== Attempt 3 failed; Attempt 4: Clean Official Google GKI 6.6 Base ==="
+                revert_c_patches
+                restore_build_files
+                cp "${CFG}.orig" "$CFG"
+                run_kleaf_build
+                write_build_info "Clean Official Google GKI 6.6 Base" "Reverted (Stock)"
+              fi
+            fi
+          fi
+          cat "$GITHUB_WORKSPACE/out/build-info.txt"
+
+      - name: Package 64-bit OrangeFox flashable zip
+        env:
+          KNAME: ${{ inputs.kernel_name }}
+        run: |
+          SAFE_NAME=$(echo "$KNAME" | tr -cd 'A-Za-z0-9._-')
+          FLASHER="$GITHUB_WORKSPACE/flasher"
+          mkdir -p "$FLASHER/META-INF/com/google/android"
+
+          MAGISK_APK_URL=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
+            | python3 -c "import sys, json; assets=json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if a['name'].endswith('.apk')))")
+          curl -fsSL -L "$MAGISK_APK_URL" -o "$GITHUB_WORKSPACE/magisk.apk"
+          unzip -p "$GITHUB_WORKSPACE/magisk.apk" lib/arm64-v8a/libmagiskboot.so > "$FLASHER/magiskboot"
+          chmod 755 "$FLASHER/magiskboot"
+          file "$FLASHER/magiskboot" | grep -qi "aarch64"
+
+          cp "$GITHUB_WORKSPACE/out/Image" "$FLASHER/Image"
+          cp "$GITHUB_WORKSPACE/out/build-info.txt" "$FLASHER/build-info.txt"
+
+          echo "# Dummy file; update-binary is a shell script." > "$FLASHER/META-INF/com/google/android/updater-script"
+
+          cat << 'FLASHER_EOF' > "$FLASHER/META-INF/com/google/android/update-binary"
+          #!/sbin/sh
+          OUTFD="$2"
+          ZIPFILE="$3"
+
+          ui_print() {
+            echo "ui_print $1" >> "/proc/self/fd/$OUTFD"
+            echo "ui_print" >> "/proc/self/fd/$OUTFD"
+          }
+
+          abort() {
+            ui_print "ERROR: $1"
+            rm -rf "$WORKDIR"
+            exit 1
+          }
+
+          WORKDIR="/tmp/kflash"
+          rm -rf "$WORKDIR"
+          mkdir -p "$WORKDIR" || abort "Failed to create $WORKDIR"
+
+          ui_print "========================================="
+          ui_print " __KNAME__ Google GKI Rootless (rodin)"
+          ui_print "========================================="
+
+          ui_print "- Extracting 64-bit magiskboot & Image..."
+          unzip -o "$ZIPFILE" "Image" "magiskboot" "build-info.txt" -d "$WORKDIR" >/dev/null 2>&1 || abort "Unzip failed"
+          chmod 755 "$WORKDIR/magiskboot"
+
+          if [ -f "$WORKDIR/build-info.txt" ]; then
+            while IFS= read -r line; do
+              ui_print " $line"
+            done < "$WORKDIR/build-info.txt"
+          fi
+
+          MAGISKBOOT="$WORKDIR/magiskboot"
+          if ! "$MAGISKBOOT" --help >/dev/null 2>&1; then
+            for mb in /sbin/magiskboot /system/bin/magiskboot /vendor/bin/magiskboot; do
+              if [ -x "$mb" ]; then
+                MAGISKBOOT="$mb"
+                break
+              fi
+            done
+          fi
+
+          SLOT=$(getprop ro.boot.slot_suffix 2>/dev/null)
+          if [ -z "$SLOT" ]; then
+            SLOT=$(sed -n 's/.*androidboot\.slot_suffix=\([^ ]*\).*/\1/p' /proc/cmdline 2>/dev/null)
+          fi
+          case "$SLOT" in
+            a) SLOT="_a" ;;
+            b) SLOT="_b" ;;
+          esac
+          ui_print "- Active boot slot: ${SLOT:-none}"
+
+          BOOT_DEV=""
+          for candidate in \
+            "/dev/block/by-name/boot${SLOT}" \
+            "/dev/block/bootdevice/by-name/boot${SLOT}" \
+            "/dev/block/platform/bootdevice/by-name/boot${SLOT}" \
+            /dev/block/platform/*/by-name/boot${SLOT}; do
+            if [ -e "$candidate" ]; then
+              BOOT_DEV="$candidate"
+              break
+            fi
+          done
+          [ -n "$BOOT_DEV" ] || abort "Boot partition not found for slot ${SLOT}"
+          ui_print "- Target partition: $BOOT_DEV"
+
+          ui_print "- Reading current boot partition..."
+          dd if="$BOOT_DEV" of="$WORKDIR/boot.img" bs=4096 2>/dev/null || abort "Failed to read boot partition"
+
+          cd "$WORKDIR" || abort "cd failed"
+          ui_print "- Unpacking boot.img (64-bit)..."
+          if ! "$MAGISKBOOT" unpack boot.img >"$WORKDIR/mb.log" 2>&1; then
+            while IFS= read -r l; do ui_print " $l"; done < "$WORKDIR/mb.log"
+            abort "magiskboot unpack failed"
+          fi
+
+          ui_print "- Swapping kernel with __KNAME__ Image..."
+          cp -f "$WORKDIR/Image" "$WORKDIR/kernel" || abort "Failed to replace kernel"
+
+          ui_print "- Repacking boot image..."
+          if ! "$MAGISKBOOT" repack boot.img new-boot.img >"$WORKDIR/mb.log" 2>&1; then
+            while IFS= read -r l; do ui_print " $l"; done < "$WORKDIR/mb.log"
+            abort "magiskboot repack failed"
+          fi
+          [ -s "$WORKDIR/new-boot.img" ] || abort "new-boot.img is empty"
+
+          ui_print "- Flashing new boot image..."
+          dd if="$WORKDIR/new-boot.img" of="$BOOT_DEV" bs=4096 2>/dev/null || abort "Failed to flash new-boot.img"
+          sync
+
+          cd /
+          rm -rf "$WORKDIR"
+          ui_print "========================================="
+          ui_print " Done! Reboot system to use __KNAME__."
+          ui_print "========================================="
+          exit 0
+          FLASHER_EOF
+
+          sed -i "s/__KNAME__/${SAFE_NAME}/g" "$FLASHER/META-INF/com/google/android/update
