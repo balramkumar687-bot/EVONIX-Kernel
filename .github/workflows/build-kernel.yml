@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       kernel_name:
-        description: 'Apna custom kernel naam (bina space ke, jaise Balram-V2)'
+        description: 'Apna custom kernel naam (bina space ke, jaise Balram-V3)'
         required: true
-        default: 'Balram-V2'
+        default: 'Balram-V3'
 
 jobs:
   build:
@@ -64,7 +64,7 @@ jobs:
           chmod +x setup-clang23.sh
           ./setup-clang23.sh
 
-      - name: Configure and Build EVONIX kernel (V2 with Fallback)
+      - name: Configure and Build EVONIX kernel (V3 Rootless with Fallback)
         run: |
           cd "$HOME/evonix-workspace/common"
           chmod +x build-evonix.sh
@@ -76,13 +76,144 @@ jobs:
           echo "Using config file: $CFG"
           cp "$CFG" "${CFG}.orig"
 
+          BBR_VER="BBRv1 (upstream 6.6)"
+          if [ -f "net/ipv4/tcp_bbr.c" ]; then
+            if grep -qiE "bbr_v3|BBR_VERSION.*3|bbr_fast_path|bbr_ecn_thresh" net/ipv4/tcp_bbr.c; then
+              BBR_VER="BBRv3 (already in EVONIX source)"
+            elif grep -qiE "bbr_v2|BBR_VERSION.*2" net/ipv4/tcp_bbr.c; then
+              BBR_VER="BBRv2 (already in EVONIX source)"
+            fi
+          fi
+          echo "Detected BBR source: $BBR_VER"
+
+          for f in net/ipv4/tcp_ipv4.c mm/vmscan.c mm/page-writeback.c; do
+            if [ -f "$f" ]; then
+              cp "$f" "${f}.orig"
+            fi
+          done
+
+          revert_c_patches() {
+            for f in net/ipv4/tcp_ipv4.c mm/vmscan.c mm/page-writeback.c; do
+              if [ -f "${f}.orig" ]; then
+                cp "${f}.orig" "$f"
+              fi
+            done
+          }
+
+          apply_c_sysctl_defaults() {
+            revert_c_patches
+            python3 - << 'PYEOF'
+          import os, re
+
+          applied = []
+
+          def patch_file(path, rules):
+              if not os.path.exists(path):
+                  return
+              with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                  text = fh.read()
+              orig = text
+              for label, pattern, repl in rules:
+                  new_text, count = re.subn(pattern, repl, text, count=1)
+                  if count > 0:
+                      text = new_text
+                      applied.append(label)
+              if text != orig:
+                  with open(path, "w", encoding="utf-8") as fh:
+                      fh.write(text)
+
+          patch_file("net/ipv4/tcp_ipv4.c", [
+              ("tcp_fastopen=3",
+               r"(net->ipv4\.sysctl_tcp_fastopen\s*=\s*)TFO_CLIENT_ENABLE(\s*;)",
+               r"\g<1>TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE\g<2>"),
+              ("tcp_slow_start_after_idle=0",
+               r"(net->ipv4\.sysctl_tcp_slow_start_after_idle\s*=\s*)1(\s*;)",
+               r"\g<1>0\g<2>"),
+              ("tcp_notsent_lowat=131072",
+               r"(net->ipv4\.sysctl_tcp_notsent_lowat\s*=\s*)UINT_MAX(\s*;)",
+               r"\g<1>131072\g<2>"),
+              ("tcp_mtu_probing=1",
+               r"(net->ipv4\.sysctl_tcp_mtu_probing\s*=\s*)0(\s*;)",
+               r"\g<1>1\g<2>"),
+          ])
+
+          patch_file("mm/vmscan.c", [
+              ("vfs_cache_pressure=60",
+               r"(int\s+sysctl_vfs_cache_pressure\s*=\s*)100(\s*;)",
+               r"\g<1>60\g<2>"),
+          ])
+
+          patch_file("mm/page-writeback.c", [
+              ("dirty_background_ratio=5",
+               r"(int\s+dirty_background_ratio\s*=\s*)10(\s*;)",
+               r"\g<1>5\g<2>"),
+              ("vm_dirty_ratio=15",
+               r"(int\s+vm_dirty_ratio\s*=\s*)20(\s*;)",
+               r"\g<1>15\g<2>"),
+          ])
+
+          summary = ", ".join(applied) if applied else "None matched"
+          with open("/tmp/c-patches.txt", "w", encoding="utf-8") as out:
+              out.write(summary)
+          print("Applied KMI-safe C sysctl defaults:", summary)
+          PYEOF
+          }
+
           clean_conflicts() {
             sed -i \
               '/CONFIG_DEFAULT_CUBIC/d; /CONFIG_DEFAULT_BBR/d; /CONFIG_DEFAULT_TCP_CONG/d; /CONFIG_NET_SCH_DEFAULT/d; /CONFIG_DEFAULT_FQ/d; /CONFIG_DEFAULT_FQ_CODEL/d; /CONFIG_DEFAULT_NET_SCH/d; /CONFIG_WQ_POWER_EFFICIENT_DEFAULT/d' \
               "$CFG"
           }
 
-          apply_v2_full_tweaks() {
+          apply_v3_full_kconfig() {
+            cp "${CFG}.orig" "$CFG"
+            clean_conflicts
+            printf '%s\n' \
+              'CONFIG_TCP_CONG_ADVANCED=y' \
+              'CONFIG_TCP_CONG_BBR=y' \
+              'CONFIG_DEFAULT_BBR=y' \
+              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
+              'CONFIG_NET_SCH_FQ=y' \
+              'CONFIG_NET_SCH_FQ_CODEL=y' \
+              'CONFIG_NET_SCH_CAKE=y' \
+              'CONFIG_NET_SCH_DEFAULT=y' \
+              'CONFIG_DEFAULT_FQ=y' \
+              'CONFIG_DEFAULT_NET_SCH="fq"' \
+              'CONFIG_LRU_GEN=y' \
+              'CONFIG_LRU_GEN_ENABLED=y' \
+              'CONFIG_CRYPTO_LZ4=y' \
+              'CONFIG_CRYPTO_ZSTD=y' \
+              'CONFIG_ZRAM_MULTI_COMP=y' \
+              'CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y' \
+              'CONFIG_CPU_IDLE_GOV_TEO=y' \
+              'CONFIG_MQ_IOSCHED_KYBER=y' \
+              'CONFIG_F2FS_FS_COMPRESSION=y' \
+              'CONFIG_F2FS_FS_LZ4=y' \
+              'CONFIG_F2FS_FS_ZSTD=y' \
+              'CONFIG_EXFAT_FS=y' \
+              'CONFIG_NTFS3_FS=y' \
+              'CONFIG_USB_RTL8152=y' \
+              'CONFIG_USB_NET_AX88179_178A=y' \
+              'CONFIG_SND_USB_AUDIO=y' \
+              'CONFIG_MEDIA_USB_SUPPORT=y' \
+              'CONFIG_USB_VIDEO_CLASS=y' \
+              'CONFIG_USB_SERIAL=y' \
+              'CONFIG_USB_SERIAL_CH341=y' \
+              'CONFIG_USB_SERIAL_CP210X=y' \
+              'CONFIG_USB_SERIAL_FTDI_SIO=y' \
+              'CONFIG_INPUT_JOYSTICK=y' \
+              'CONFIG_NEW_LEDS=y' \
+              'CONFIG_LEDS_CLASS=y' \
+              'CONFIG_LEDS_CLASS_MULTICOLOR=y' \
+              'CONFIG_HID_SONY=y' \
+              'CONFIG_HID_PLAYSTATION=y' \
+              'CONFIG_HID_MICROSOFT=y' \
+              'CONFIG_HID_NINTENDO=y' \
+              'CONFIG_JOYSTICK_XPAD=y' \
+              'CONFIG_WIREGUARD=y' >> "$CFG"
+          }
+
+          apply_v2_full_kconfig() {
             cp "${CFG}.orig" "$CFG"
             clean_conflicts
             printf '%s\n' \
@@ -119,35 +250,7 @@ jobs:
               'CONFIG_WIREGUARD=y' >> "$CFG"
           }
 
-          apply_v1_full_tweaks() {
-            cp "${CFG}.orig" "$CFG"
-            clean_conflicts
-            printf '%s\n' \
-              'CONFIG_TCP_CONG_ADVANCED=y' \
-              'CONFIG_TCP_CONG_BBR=y' \
-              'CONFIG_DEFAULT_BBR=y' \
-              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
-              'CONFIG_NET_SCH_FQ=y' \
-              'CONFIG_NET_SCH_FQ_CODEL=y' \
-              'CONFIG_LRU_GEN=y' \
-              'CONFIG_LRU_GEN_ENABLED=y' \
-              'CONFIG_CRYPTO_LZ4=y' \
-              'CONFIG_CRYPTO_ZSTD=y' \
-              'CONFIG_EXFAT_FS=y' \
-              'CONFIG_NTFS3_FS=y' \
-              'CONFIG_INPUT_JOYSTICK=y' \
-              'CONFIG_NEW_LEDS=y' \
-              'CONFIG_LEDS_CLASS=y' \
-              'CONFIG_LEDS_CLASS_MULTICOLOR=y' \
-              'CONFIG_HID_SONY=y' \
-              'CONFIG_HID_PLAYSTATION=y' \
-              'CONFIG_HID_MICROSOFT=y' \
-              'CONFIG_HID_NINTENDO=y' \
-              'CONFIG_JOYSTICK_XPAD=y' \
-              'CONFIG_WIREGUARD=y' >> "$CFG"
-          }
-
-          apply_gki_safe_tweaks() {
+          apply_gki_safe_kconfig() {
             cp "${CFG}.orig" "$CFG"
             clean_conflicts
             printf '%s\n' \
@@ -165,30 +268,44 @@ jobs:
               'CONFIG_WIREGUARD=y' >> "$CFG"
           }
 
-          echo "=== Attempt 1: V2 Full Tweaks (V1 + DefaultFQ, ZRAM_MultiComp, PowerEffWQ, TEO, Kyber, USB-LAN) ==="
-          apply_v2_full_tweaks
+          write_build_info() {
+            PROFILE_NAME="$1"
+            CPATCH_INFO="$2"
+            {
+              echo "Profile: ${PROFILE_NAME}"
+              echo "BBR Source: ${BBR_VER}"
+              echo "Rootless Sysctl Defaults: ${CPATCH_INFO}"
+            } > "$GITHUB_WORKSPACE/out/build-info.txt"
+          }
+
+          echo "=== Attempt 1: V3 Ultimate (C-Sysctl Defaults + V3 Full Kconfig) ==="
+          apply_c_sysctl_defaults
+          CPATCHES=$(cat /tmp/c-patches.txt 2>/dev/null || echo "None")
+          apply_v3_full_kconfig
           rm -rf "$GITHUB_WORKSPACE/out"
           if EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out" && [ -f "$GITHUB_WORKSPACE/out/Image" ]; then
-            echo "Profile: V2 Full Tweaks (BBR+DefaultFQ+MGLRU+ZRAM_MultiComp+PowerEffWQ+TEO+Kyber+NTFS3+Gamepads+USBLAN+WireGuard)" > "$GITHUB_WORKSPACE/out/build-info.txt"
+            write_build_info "V3 Ultimate (C-Sysctl + V2 + CAKE + F2FS-Comp + USB-DAC/UVC/Serial)" "$CPATCHES"
           else
-            echo "=== Attempt 1 rejected by Kleaf; Attempt 2: V1 Full Tweaks ==="
-            apply_v1_full_tweaks
+            echo "=== Attempt 1 rejected by Kleaf; Attempt 2: V3 Core (C-Sysctl + V2 Proven Kconfig) ==="
+            apply_v2_full_kconfig
             rm -rf "$GITHUB_WORKSPACE/out"
             if EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out" && [ -f "$GITHUB_WORKSPACE/out/Image" ]; then
-              echo "Profile: V1 Full Tweaks (BBR+FQ_CODEL+MGLRU+NTFS3+Gamepads+WireGuard)" > "$GITHUB_WORKSPACE/out/build-info.txt"
+              write_build_info "V3 Core (C-Sysctl + V2 Full Kconfig)" "$CPATCHES"
             else
-              echo "=== Attempt 2 rejected by Kleaf; Attempt 3: GKI-Safe Tweaks ==="
-              apply_gki_safe_tweaks
+              echo "=== Attempt 2 rejected by Kleaf; Attempt 3: GKI-Safe Tweaks (Clean C) ==="
+              revert_c_patches
+              apply_gki_safe_kconfig
               rm -rf "$GITHUB_WORKSPACE/out"
               if EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out" && [ -f "$GITHUB_WORKSPACE/out/Image" ]; then
-                echo "Profile: GKI-Safe Tweaks (BBR+FQ_CODEL+MGLRU+exFAT+WireGuard)" > "$GITHUB_WORKSPACE/out/build-info.txt"
+                write_build_info "GKI-Safe Tweaks (BBR+FQ_CODEL+MGLRU+exFAT+WireGuard)" "Reverted (Stock)"
               else
                 echo "=== Attempt 3 rejected by Kleaf; Attempt 4: Clean EVONIX Rootless Base ==="
+                revert_c_patches
                 cp "${CFG}.orig" "$CFG"
                 rm -rf "$GITHUB_WORKSPACE/out"
                 EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out"
                 [ -f "$GITHUB_WORKSPACE/out/Image" ]
-                echo "Profile: Clean EVONIX Rootless Base" > "$GITHUB_WORKSPACE/out/build-info.txt"
+                write_build_info "Clean EVONIX Rootless Base" "Reverted (Stock)"
               fi
             fi
           fi
@@ -323,7 +440,7 @@ jobs:
       - name: Upload kernel zip and Image
         uses: actions/upload-artifact@v4
         with:
-          name: EVONIX-Rodin-Rootless-64bit-V2
+          name: EVONIX-Rodin-Rootless-64bit-V3
           path: |
             *-Rodin-Rootless-64bit.zip
             out/Image
