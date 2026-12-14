@@ -1,4 +1,4 @@
-name: Build Google Latest GKI V3.2 KMI-Safe (Rodin)
+name: Build Google Latest GKI V3.3 Clean-Stamp (Rodin)
 
 on:
   workflow_dispatch:
@@ -8,18 +8,23 @@ on:
         required: true
         default: 'Balram-GKI-V3'
       kconfig_profile:
-        description: 'Kconfig profile (kmi_safe_bbr = sirf BBR; pure_stock_gki = 100% stock KMI)'
+        description: 'pure_stock_gki (pehle ispar Wi-Fi/BT/Hotspot test karo) ya kmi_safe_bbr'
         required: true
         type: choice
-        default: 'kmi_safe_bbr'
+        default: 'pure_stock_gki'
         options:
-          - kmi_safe_bbr
           - pure_stock_gki
+          - kmi_safe_bbr
+      enable_sysctl_tweaks:
+        description: 'KMI-safe C sysctl defaults lagao (false = 100% vanilla Google source)'
+        required: false
+        type: boolean
+        default: true
       force_build:
         description: 'Naya Google commit na hone par bhi force rebuild karo'
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -34,8 +39,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORCE_BUILD: ${{ inputs.force_build }}
           KPROFILE: ${{ inputs.kconfig_profile }}
+          SYSCTL_ON: ${{ inputs.enable_sysctl_tweaks }}
         run: |
-          WORKFLOW_REV="V3.2-${KPROFILE}"
+          WORKFLOW_REV="V3.3-${KPROFILE}-sysctl_${SYSCTL_ON}"
           echo "WORKFLOW_REV=${WORKFLOW_REV}" >> "$GITHUB_ENV"
           echo "SKIP_BUILD=false" >> "$GITHUB_ENV"
 
@@ -91,15 +97,17 @@ jobs:
           echo "GKI_VER=${GKI_VER}" >> "$GITHUB_ENV"
           echo "Synced Google GKI Linux ${GKI_VER} (${GKI_SHA}, ${GKI_DATE})"
 
+          # Reclaim disk space and remove all broken .git symlinks/dirs from repo
           rm -rf .repo
-          find "$HOME/gki-workspace" -maxdepth 4 -name ".git" -type l -delete
+          find "$HOME/gki-workspace" -maxdepth 4 -name ".git" -exec rm -rf {} +
           df -h
 
-      - name: Configure and Build Google Latest GKI (V3.2 KMI-Safe Rootless)
+      - name: Configure and Build Google Latest GKI (V3.3 Clean-Stamp Rootless)
         if: env.SKIP_BUILD != 'true'
         env:
           KNAME: ${{ inputs.kernel_name }}
           KPROFILE: ${{ inputs.kconfig_profile }}
+          SYSCTL_ON: ${{ inputs.enable_sysctl_tweaks }}
         run: |
           cd "$HOME/gki-workspace"
           SAFE_USER=$(echo "$KNAME" | tr -cd 'A-Za-z0-9._-' | cut -c1-32)
@@ -108,22 +116,41 @@ jobs:
 
           CFG="common/arch/arm64/configs/gki_defconfig"
           [ -f "$CFG" ] || { echo "ERROR: $CFG not found"; exit 1; }
-          cp "$CFG" "${CFG}.orig"
 
-          python3 - << 'PYDEF'
-          import glob, os, shutil
+          # Keep all backups outside common/ so git status stays 100% clean
+          BACKUP_DIR="/tmp/gki_backups"
+          rm -rf "$BACKUP_DIR"
+          mkdir -p "$BACKUP_DIR"
 
-          candidates = [
-              "common/BUILD.bazel",
-              "build/kernel/kleaf/common_kernels.bzl",
-              "build/kernel/kleaf/impl/common_kernels.bzl",
-              "common/scripts/mkcompile_h",
-          ] + glob.glob("common/build.config*")
+          backup_file() {
+            local src="$1"
+            if [ -f "$src" ]; then
+              mkdir -p "$BACKUP_DIR/$(dirname "$src")"
+              cp -a "$src" "$BACKUP_DIR/$src"
+            fi
+          }
 
-          for path in candidates:
-              if os.path.isfile(path) and not os.path.exists(path + ".orig"):
-                  shutil.copy2(path, path + ".orig")
-          PYDEF
+          restore_file() {
+            local dst="$1"
+            if [ -f "$BACKUP_DIR/$dst" ]; then
+              cp -a "$BACKUP_DIR/$dst" "$dst"
+            fi
+          }
+
+          backup_file "$CFG"
+          backup_file "common/BUILD.bazel"
+          backup_file "build/kernel/kleaf/common_kernels.bzl"
+          backup_file "build/kernel/kleaf/impl/common_kernels.bzl"
+          backup_file "common/scripts/mkcompile_h"
+          backup_file "common/scripts/setlocalversion"
+          for f in common/build.config*; do
+            [ -f "$f" ] && backup_file "$f"
+          done
+
+          C_TARGETS="common/net/ipv4/tcp_ipv4.c common/mm/vmscan.c common/mm/page-writeback.c common/mm/swap.c common/mm/vmstat.c"
+          for f in $C_TARGETS; do
+            backup_file "$f"
+          done
 
           disable_defconfig_check() {
             python3 - << 'PYDIS'
@@ -146,9 +173,10 @@ jobs:
               if new_text != text:
                   with open(path, "w", encoding="utf-8") as fh:
                       fh.write(new_text)
+                  print("Disabled check_defconfig in:", path)
 
           for path in glob.glob("common/build.config*"):
-              if not os.path.isfile(path) or path.endswith(".orig"):
+              if not os.path.isfile(path):
                   continue
               with open(path, "r", encoding="utf-8", errors="ignore") as fh:
                   text = fh.read()
@@ -161,27 +189,21 @@ jobs:
               if new_text != text:
                   with open(path, "w", encoding="utf-8") as fh:
                       fh.write(new_text)
+                  print("Commented check_defconfig in:", path)
           PYDIS
           }
 
           restore_build_files() {
-            python3 - << 'PYRES'
-          import glob, os, shutil
-
-          candidates = [
-              "common/BUILD.bazel",
-              "build/kernel/kleaf/common_kernels.bzl",
-              "build/kernel/kleaf/impl/common_kernels.bzl",
-          ] + glob.glob("common/build.config*")
-
-          for path in candidates:
-              orig = path + ".orig"
-              if os.path.isfile(orig):
-                  shutil.copy2(orig, path)
-          PYRES
+            restore_file "common/BUILD.bazel"
+            restore_file "build/kernel/kleaf/common_kernels.bzl"
+            restore_file "build/kernel/kleaf/impl/common_kernels.bzl"
+            for f in common/build.config*; do
+              [ -f "$f" ] && restore_file "$f"
+            done
           }
 
           apply_kmi_safe_identity() {
+            restore_file "common/scripts/mkcompile_h"
             python3 - << 'PYID'
           import os, re
 
@@ -227,14 +249,17 @@ jobs:
           PYID
           }
 
-          C_TARGETS="common/net/ipv4/tcp_ipv4.c common/mm/vmscan.c common/mm/page-writeback.c common/mm/swap.c common/mm/vmstat.c"
-          for f in $C_TARGETS; do
-            [ -f "$f" ] && cp "$f" "${f}.orig"
-          done
+          patch_setlocalversion_no_dirty() {
+            restore_file "common/scripts/setlocalversion"
+            if [ -f "common/scripts/setlocalversion" ]; then
+              sed -i 's/echo "-dirty"//g; s/printf "%s" "-dirty"//g; s/-dirty//g' common/scripts/setlocalversion
+              chmod +x common/scripts/setlocalversion
+            fi
+          }
 
           revert_c_patches() {
             for f in $C_TARGETS; do
-              [ -f "${f}.orig" ] && cp "${f}.orig" "$f"
+              restore_file "$f"
             done
           }
 
@@ -313,9 +338,11 @@ jobs:
           }
 
           apply_minimal_bbr_kconfig() {
-            cp "${CFG}.orig" "$CFG"
-            sed -i '/CONFIG_DEFAULT_CUBIC/d; /CONFIG_DEFAULT_BBR/d; /CONFIG_DEFAULT_TCP_CONG/d' "$CFG"
+            restore_file "$CFG"
+            sed -i '/CONFIG_DEFAULT_CUBIC/d; /CONFIG_DEFAULT_BBR/d; /CONFIG_DEFAULT_TCP_CONG/d; /CONFIG_LOCALVERSION_AUTO/d; /CONFIG_MODULE_ALLOW_BTF_MISMATCH/d' "$CFG"
             for entry in \
+              'CONFIG_LOCALVERSION_AUTO=n' \
+              'CONFIG_MODULE_ALLOW_BTF_MISMATCH=y' \
               'CONFIG_TCP_CONG_ADVANCED=y' \
               'CONFIG_TCP_CONG_BBR=y' \
               'CONFIG_DEFAULT_BBR=y' \
@@ -326,11 +353,30 @@ jobs:
             done
           }
 
+          prepare_clean_git_for_stamp() {
+            patch_setlocalversion_no_dirty
+            rm -rf common/.git
+            git -C common init -q
+            git -C common add -A
+            git -C common commit -qm "rodin-gki-clean"
+            echo "Clean git HEAD in common/: $(git -C common rev-parse --short=12 HEAD)"
+            echo "Git dirty check (must be empty): '$(git -C common status --porcelain)'"
+          }
+
           run_kleaf_build() {
+            prepare_clean_git_for_stamp
             rm -rf "$GITHUB_WORKSPACE/out"
             mkdir -p "$GITHUB_WORKSPACE/out"
-            tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/out"
-            [ -f "$GITHUB_WORKSPACE/out/Image" ]
+
+            tools/bazel run --config=stamp --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/out"
+            [ -f "$GITHUB_WORKSPACE/out/Image" ] || return 1
+
+            UNAME_STR=$(strings "$GITHUB_WORKSPACE/out/Image" 2>/dev/null | grep -m1 "^Linux version " || echo "Unknown")
+            echo "Built Image Banner: ${UNAME_STR}"
+            if echo "$UNAME_STR" | grep -qi "dirty"; then
+              echo "ERROR: -dirty / -maybe-dirty detected in Image banner! Aborting."
+              return 1
+            fi
           }
 
           write_build_info() {
@@ -350,28 +396,33 @@ jobs:
           }
 
           apply_kmi_safe_identity
-          apply_c_sysctl_defaults
-          CPATCHES=$(cat /tmp/c-patches.txt 2>/dev/null || echo "None")
+          if [ "$SYSCTL_ON" = "true" ]; then
+            apply_c_sysctl_defaults
+            CPATCHES=$(cat /tmp/c-patches.txt 2>/dev/null || echo "None")
+          else
+            revert_c_patches
+            CPATCHES="Disabled (100% Vanilla Google Source)"
+          fi
 
           if [ "$KPROFILE" = "kmi_safe_bbr" ]; then
-            echo "=== Attempt 1: V3.2 KMI-Safe Minimal BBR + C-Sysctl (No Bloat Kconfigs) ==="
+            echo "=== Attempt 1: V3.3 Clean-Stamp Minimal BBR + BTF-Allow ==="
             disable_defconfig_check
             apply_minimal_bbr_kconfig
             if run_kleaf_build; then
-              write_build_info "Google GKI V3.2 KMI-Safe (Minimal BBR + C-Sysctl)" "$CPATCHES"
+              write_build_info "Google GKI V3.3 Clean-Stamp (Minimal BBR + BTF-Allow)" "$CPATCHES"
             else
-              echo "=== Attempt 1 failed; Fallback: 100% Pure Stock gki_defconfig + C-Sysctl ==="
+              echo "=== Attempt 1 failed; Fallback: V3.3 Pure Stock gki_defconfig ==="
               restore_build_files
-              cp "${CFG}.orig" "$CFG"
+              restore_file "$CFG"
               run_kleaf_build
-              write_build_info "Google GKI V3.2 Pure Stock KMI + C-Sysctl" "$CPATCHES"
+              write_build_info "Google GKI V3.3 Clean-Stamp (Pure Stock KMI Fallback)" "$CPATCHES"
             fi
           else
-            echo "=== Building 100% Pure Stock gki_defconfig + C-Sysctl (Zero KMI Drift) ==="
+            echo "=== Building V3.3 Clean-Stamp 100% Pure Stock gki_defconfig ==="
             restore_build_files
-            cp "${CFG}.orig" "$CFG"
+            restore_file "$CFG"
             run_kleaf_build
-            write_build_info "Google GKI V3.2 Pure Stock KMI + C-Sysctl" "$CPATCHES"
+            write_build_info "Google GKI V3.3 Clean-Stamp (Pure Stock KMI)" "$CPATCHES"
           fi
           cat "$GITHUB_WORKSPACE/out/build-info.txt"
 
@@ -420,7 +471,7 @@ jobs:
           mkdir -p "$WORKDIR" || abort "Failed to create $WORKDIR"
 
           ui_print "========================================="
-          ui_print " __KNAME__ Google GKI V3.2 KMI-Safe"
+          ui_print " __KNAME__ Google GKI V3.3 Clean-Stamp"
           ui_print "========================================="
 
           ui_print "- Extracting 64-bit magiskboot & Image..."
@@ -502,7 +553,7 @@ jobs:
           sed -i "s/__KNAME__/${SAFE_NAME}/g" "$FLASHER/META-INF/com/google/android/update-binary"
           chmod 755 "$FLASHER/META-INF/com/google/android/update-binary"
 
-          ZIP_PATH="$GITHUB_WORKSPACE/${SAFE_NAME}-Linux-${GKI_VER}-Rodin-V3.2-KMI-Safe.zip"
+          ZIP_PATH="$GITHUB_WORKSPACE/${SAFE_NAME}-Linux-${GKI_VER}-Rodin-V3.3-CleanStamp.zip"
           cd "$FLASHER"
           zip -r9 "$ZIP_PATH" .
           echo "ZIP_PATH=${ZIP_PATH}" >> "$GITHUB_ENV"
@@ -511,9 +562,9 @@ jobs:
         if: env.SKIP_BUILD != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: Google-GKI-Rodin-Rootless-64bit-V3.2
+          name: Google-GKI-Rodin-Rootless-64bit-V3.3
           path: |
-            *-Rodin-V3.2-KMI-Safe.zip
+            *-Rodin-V3.3-CleanStamp.zip
             out/Image
             out/build-info.txt
 
@@ -524,7 +575,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="gki-${GKI_VER}-${GKI_SHA}-r${{ github.run_number }}"
-          TITLE="${SAFE_NAME} — Linux ${GKI_VER} (V3.2 KMI-Safe)"
+          TITLE="${SAFE_NAME} — Linux ${GKI_VER} (V3.3 Clean-Stamp)"
           gh release create "$TAG" \
             "$ZIP_PATH" \
             "$GITHUB_WORKSPACE/out/Image" \
