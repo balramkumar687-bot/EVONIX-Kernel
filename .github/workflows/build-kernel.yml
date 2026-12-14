@@ -1,12 +1,21 @@
-name: Build Rodin Kernel
+name: Build Rodin Kernel (EVONIX V3 + BBRv3)
 
 on:
   workflow_dispatch:
     inputs:
       kernel_name:
-        description: 'Apna custom kernel naam (bina space ke, jaise Balram-V3)'
+        description: 'Apna custom kernel naam (bina space ke, jaise Balram-V3-BBRv3)'
         required: true
-        default: 'Balram-V3'
+        default: 'Balram-V3-BBRv3'
+      enable_bbrv3:
+        description: 'Google official BBRv3 patch automatically fetch aur apply karo'
+        required: false
+        type: boolean
+        default: true
+      bbrv3_patch_url:
+        description: 'Optional: Custom raw .patch URL (khali chhodo to auto Google BBRv3 use hoga)'
+        required: false
+        default: ''
 
 jobs:
   build:
@@ -22,9 +31,15 @@ jobs:
       - name: Install build tools and repo
         run: |
           sudo apt-get update
-          sudo apt-get install -y git curl python3 zip unzip bc bison flex libssl-dev libelf-dev cpio file
+          sudo apt-get install -y git curl python3 zip unzip bc bison flex libssl-dev libelf-dev cpio file rsync patch
           sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
           sudo chmod +x /usr/local/bin/repo
+
+      - name: Checkout user repo (optional local patches)
+        uses: actions/checkout@v4
+        with:
+          path: user-repo
+          fetch-depth: 1
 
       - name: Checkout EVONIX Rootless (hyperos/normal)
         uses: actions/checkout@v4
@@ -40,6 +55,7 @@ jobs:
           KNAME: ${{ inputs.kernel_name }}
         run: |
           SAFE_NAME=$(echo "$KNAME" | tr -cd 'A-Za-z0-9._-')
+          [ -n "$SAFE_NAME" ] || SAFE_NAME="Balram-V3-BBRv3"
           sed -i "s/^EXTRAVERSION[[:space:]]*=.*/EXTRAVERSION = -${SAFE_NAME}/" "$GITHUB_WORKSPACE/evonix-src/Makefile"
           grep "^EXTRAVERSION" "$GITHUB_WORKSPACE/evonix-src/Makefile"
 
@@ -50,11 +66,10 @@ jobs:
           mkdir -p "$HOME/evonix-workspace"
           cd "$HOME/evonix-workspace"
 
-          repo init -u https://android.googlesource.com/kernel/manifest -b common-android15-6.6
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android15-6.6 --depth=1
           repo sync -c --no-tags --no-clone-bundle -j"$(nproc)"
           rm -rf .repo
           rm -rf common
-
           mv "$GITHUB_WORKSPACE/evonix-src" "$HOME/evonix-workspace/common"
           df -h
 
@@ -64,7 +79,10 @@ jobs:
           chmod +x setup-clang23.sh
           ./setup-clang23.sh
 
-      - name: Configure and Build EVONIX kernel (V3 Rootless with Fallback)
+      - name: Configure and Build EVONIX kernel (V3 + Auto BBRv3)
+        env:
+          ENABLE_BBRV3: ${{ inputs.enable_bbrv3 }}
+          BBRV3_URL: ${{ inputs.bbrv3_patch_url }}
         run: |
           cd "$HOME/evonix-workspace/common"
           chmod +x build-evonix.sh
@@ -74,31 +92,95 @@ jobs:
             CFG=$(find arch/arm64/configs -maxdepth 1 \( -name "*evonix*" -o -name "gki_defconfig" \) | head -n 1)
           fi
           echo "Using config file: $CFG"
-          cp "$CFG" "${CFG}.orig"
 
-          BBR_VER="BBRv1 (upstream 6.6)"
-          if [ -f "net/ipv4/tcp_bbr.c" ]; then
-            if grep -qiE "bbr_v3|BBR_VERSION.*3|bbr_fast_path|bbr_ecn_thresh" net/ipv4/tcp_bbr.c; then
-              BBR_VER="BBRv3 (already in EVONIX source)"
-            elif grep -qiE "bbr_v2|BBR_VERSION.*2" net/ipv4/tcp_bbr.c; then
-              BBR_VER="BBRv2 (already in EVONIX source)"
+          mkdir -p /tmp/evonix_orig
+          cp "$CFG" "/tmp/evonix_orig/cfg.orig"
+          tar -cf /tmp/evonix_orig/net_include.tar net include
+
+          detect_bbr_ver() {
+            BBR_VER="BBRv1 (upstream 6.6)"
+            if [ -f "net/ipv4/tcp_bbr3.c" ] || grep -qiE "bbr_v3|BBR_VERSION.*3|bbr_fast_path|bbr_ecn_thresh|bbr3_init|tcp_bbr3" net/ipv4/tcp_bbr*.c 2>/dev/null; then
+              BBR_VER="BBRv3"
+            elif grep -qiE "bbr_v2|BBR_VERSION.*2" net/ipv4/tcp_bbr*.c 2>/dev/null; then
+              BBR_VER="BBRv2"
+            fi
+          }
+
+          detect_bbr_ver
+          BBR_PATCH_STATUS="Already ${BBR_VER} in EVONIX source"
+          BBR_PATCH_APPLIED="false"
+          BBR_PATCH_FILE="/tmp/bbrv3.patch"
+
+          if [ "$BBR_VER" != "BBRv3" ] && [ "$ENABLE_BBRV3" = "true" ]; then
+            if [ -n "$BBRV3_URL" ]; then
+              echo "Downloading custom BBRv3 patch from URL..."
+              curl -fsSL "$BBRV3_URL" -o "$BBR_PATCH_FILE" || rm -f "$BBR_PATCH_FILE"
+            elif [ -f "$GITHUB_WORKSPACE/user-repo/patches/bbrv3.patch" ]; then
+              echo "Using repo patches/bbrv3.patch..."
+              cp "$GITHUB_WORKSPACE/user-repo/patches/bbrv3.patch" "$BBR_PATCH_FILE"
+            else
+              echo "Fetching official Google BBRv3 source (google/bbr v3 branch)..."
+              rm -rf /tmp/google-bbr
+              if git clone --depth=40 --branch v3 https://github.com/google/bbr.git /tmp/google-bbr; then
+                BASE_COMMIT=$(git -C /tmp/google-bbr log --grep="bbr" --reverse --format="%H" | head -n 1)
+                if [ -n "$BASE_COMMIT" ] && git -C /tmp/google-bbr rev-parse --verify "${BASE_COMMIT}^" >/dev/null 2>&1; then
+                  git -C /tmp/google-bbr diff "${BASE_COMMIT}^..HEAD" -- include/ net/ipv4/ > "$BBR_PATCH_FILE"
+                  echo "Generated BBRv3 diff ($(wc -l < "$BBR_PATCH_FILE") lines) from google/bbr v3"
+                fi
+              fi
+            fi
+
+            if [ -s "$BBR_PATCH_FILE" ]; then
+              echo "Applying BBRv3 patch..."
+              if patch -p1 --batch --forward --fuzz=3 --dry-run < "$BBR_PATCH_FILE"; then
+                patch -p1 --batch --forward --fuzz=3 < "$BBR_PATCH_FILE"
+                BBR_PATCH_APPLIED="true"
+                detect_bbr_ver
+                BBR_PATCH_STATUS="Applied cleanly (${BBR_VER})"
+                echo "SUCCESS: $BBR_PATCH_STATUS"
+              else
+                echo "Dry-run had conflicts; restoring clean net/include and keeping ${BBR_VER}..."
+                tar -xf /tmp/evonix_orig/net_include.tar
+                BBR_PATCH_STATUS="Skipped due to 6.6.144 patch conflict; kept ${BBR_VER}"
+              fi
+            else
+              BBR_PATCH_STATUS="Could not generate BBRv3 patch; kept ${BBR_VER}"
             fi
           fi
-          echo "Detected BBR source: $BBR_VER"
+          echo "Detected BBR source: $BBR_VER | Status: $BBR_PATCH_STATUS"
 
-          for f in net/ipv4/tcp_ipv4.c mm/vmscan.c mm/page-writeback.c; do
-            if [ -f "$f" ]; then
-              cp "$f" "${f}.orig"
-            fi
-          done
-
-          revert_c_patches() {
+          backup_c_targets() {
+            rm -rf /tmp/evonix_orig/c_targets
+            mkdir -p /tmp/evonix_orig/c_targets
             for f in net/ipv4/tcp_ipv4.c mm/vmscan.c mm/page-writeback.c; do
-              if [ -f "${f}.orig" ]; then
-                cp "${f}.orig" "$f"
+              if [ -f "$f" ]; then
+                mkdir -p "/tmp/evonix_orig/c_targets/$(dirname "$f")"
+                cp "$f" "/tmp/evonix_orig/c_targets/$f"
               fi
             done
           }
+
+          revert_c_patches() {
+            for f in net/ipv4/tcp_ipv4.c mm/vmscan.c mm/page-writeback.c; do
+              if [ -f "/tmp/evonix_orig/c_targets/$f" ]; then
+                cp "/tmp/evonix_orig/c_targets/$f" "$f"
+              fi
+            done
+          }
+
+          revert_bbrv3_patch() {
+            if [ "$BBR_PATCH_APPLIED" = "true" ]; then
+              echo "Reverting BBRv3 patch back to original EVONIX source..."
+              rm -f net/ipv4/tcp_bbr3.c
+              tar -xf /tmp/evonix_orig/net_include.tar
+              BBR_PATCH_APPLIED="false"
+              detect_bbr_ver
+              BBR_PATCH_STATUS="Reverted after Kleaf build/ABI error; fell back to ${BBR_VER}"
+              backup_c_targets
+            fi
+          }
+
+          backup_c_targets
 
           apply_c_sysctl_defaults() {
             revert_c_patches
@@ -161,18 +243,39 @@ jobs:
 
           clean_conflicts() {
             sed -i \
-              '/CONFIG_DEFAULT_CUBIC/d; /CONFIG_DEFAULT_BBR/d; /CONFIG_DEFAULT_TCP_CONG/d; /CONFIG_NET_SCH_DEFAULT/d; /CONFIG_DEFAULT_FQ/d; /CONFIG_DEFAULT_FQ_CODEL/d; /CONFIG_DEFAULT_NET_SCH/d; /CONFIG_WQ_POWER_EFFICIENT_DEFAULT/d' \
+              '/CONFIG_DEFAULT_CUBIC/d; /CONFIG_DEFAULT_BBR/d; /CONFIG_DEFAULT_TCP_CONG/d; /CONFIG_TCP_CONG_BBR/d; /CONFIG_NET_SCH_DEFAULT/d; /CONFIG_DEFAULT_FQ/d; /CONFIG_DEFAULT_FQ_CODEL/d; /CONFIG_DEFAULT_NET_SCH/d; /CONFIG_WQ_POWER_EFFICIENT_DEFAULT/d' \
               "$CFG"
           }
 
+          append_bbr_kconfig() {
+            if grep -q "config TCP_CONG_BBR3" net/ipv4/Kconfig 2>/dev/null; then
+              printf '%s\n' \
+                'CONFIG_TCP_CONG_ADVANCED=y' \
+                'CONFIG_TCP_CONG_BBR3=y' >> "$CFG"
+              if grep -q "config DEFAULT_BBR3" net/ipv4/Kconfig 2>/dev/null; then
+                printf '%s\n' \
+                  'CONFIG_DEFAULT_BBR3=y' \
+                  'CONFIG_DEFAULT_TCP_CONG="bbr3"' >> "$CFG"
+              else
+                printf '%s\n' \
+                  'CONFIG_TCP_CONG_BBR=y' \
+                  'CONFIG_DEFAULT_BBR=y' \
+                  'CONFIG_DEFAULT_TCP_CONG="bbr"' >> "$CFG"
+              fi
+            else
+              printf '%s\n' \
+                'CONFIG_TCP_CONG_ADVANCED=y' \
+                'CONFIG_TCP_CONG_BBR=y' \
+                'CONFIG_DEFAULT_BBR=y' \
+                'CONFIG_DEFAULT_TCP_CONG="bbr"' >> "$CFG"
+            fi
+          }
+
           apply_v3_full_kconfig() {
-            cp "${CFG}.orig" "$CFG"
+            cp "/tmp/evonix_orig/cfg.orig" "$CFG"
             clean_conflicts
+            append_bbr_kconfig
             printf '%s\n' \
-              'CONFIG_TCP_CONG_ADVANCED=y' \
-              'CONFIG_TCP_CONG_BBR=y' \
-              'CONFIG_DEFAULT_BBR=y' \
-              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
               'CONFIG_NET_SCH_FQ=y' \
               'CONFIG_NET_SCH_FQ_CODEL=y' \
               'CONFIG_NET_SCH_CAKE=y' \
@@ -214,13 +317,10 @@ jobs:
           }
 
           apply_v2_full_kconfig() {
-            cp "${CFG}.orig" "$CFG"
+            cp "/tmp/evonix_orig/cfg.orig" "$CFG"
             clean_conflicts
+            append_bbr_kconfig
             printf '%s\n' \
-              'CONFIG_TCP_CONG_ADVANCED=y' \
-              'CONFIG_TCP_CONG_BBR=y' \
-              'CONFIG_DEFAULT_BBR=y' \
-              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
               'CONFIG_NET_SCH_FQ=y' \
               'CONFIG_NET_SCH_FQ_CODEL=y' \
               'CONFIG_NET_SCH_DEFAULT=y' \
@@ -251,13 +351,10 @@ jobs:
           }
 
           apply_gki_safe_kconfig() {
-            cp "${CFG}.orig" "$CFG"
+            cp "/tmp/evonix_orig/cfg.orig" "$CFG"
             clean_conflicts
+            append_bbr_kconfig
             printf '%s\n' \
-              'CONFIG_TCP_CONG_ADVANCED=y' \
-              'CONFIG_TCP_CONG_BBR=y' \
-              'CONFIG_DEFAULT_BBR=y' \
-              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
               'CONFIG_NET_SCH_FQ=y' \
               'CONFIG_NET_SCH_FQ_CODEL=y' \
               'CONFIG_LRU_GEN=y' \
@@ -274,37 +371,51 @@ jobs:
             {
               echo "Profile: ${PROFILE_NAME}"
               echo "BBR Source: ${BBR_VER}"
+              echo "BBRv3 Patch Status: ${BBR_PATCH_STATUS}"
               echo "Rootless Sysctl Defaults: ${CPATCH_INFO}"
             } > "$GITHUB_WORKSPACE/out/build-info.txt"
           }
 
-          echo "=== Attempt 1: V3 Ultimate (C-Sysctl Defaults + V3 Full Kconfig) ==="
+          run_evonix_build() {
+            rm -rf "$GITHUB_WORKSPACE/out"
+            EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out" && [ -f "$GITHUB_WORKSPACE/out/Image" ]
+          }
+
+          echo "=== Attempt 1: V3 Ultimate (${BBR_VER} + C-Sysctl + V3 Full Kconfig) ==="
           apply_c_sysctl_defaults
           CPATCHES=$(cat /tmp/c-patches.txt 2>/dev/null || echo "None")
           apply_v3_full_kconfig
-          rm -rf "$GITHUB_WORKSPACE/out"
-          if EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out" && [ -f "$GITHUB_WORKSPACE/out/Image" ]; then
-            write_build_info "V3 Ultimate (C-Sysctl + V2 + CAKE + F2FS-Comp + USB-DAC/UVC/Serial)" "$CPATCHES"
+          if run_evonix_build; then
+            write_build_info "V3 Ultimate (${BBR_VER} + C-Sysctl + CAKE + F2FS-Comp + USB-DAC/UVC/Serial)" "$CPATCHES"
           else
-            echo "=== Attempt 1 rejected by Kleaf; Attempt 2: V3 Core (C-Sysctl + V2 Proven Kconfig) ==="
+            if [ "$BBR_PATCH_APPLIED" = "true" ]; then
+              echo "=== Attempt 1 failed with BBRv3; reverting BBRv3 and retrying V3 Ultimate ==="
+              revert_bbrv3_patch
+              apply_c_sysctl_defaults
+              CPATCHES=$(cat /tmp/c-patches.txt 2>/dev/null || echo "None")
+              apply_v3_full_kconfig
+              if run_evonix_build; then
+                write_build_info "V3 Ultimate (${BBR_VER} Fallback + C-Sysctl + V3 Full Kconfig)" "$CPATCHES"
+                cat "$GITHUB_WORKSPACE/out/build-info.txt"
+                exit 0
+              fi
+            fi
+
+            echo "=== Attempt 2: V3 Core (C-Sysctl + V2 Proven Kconfig) ==="
             apply_v2_full_kconfig
-            rm -rf "$GITHUB_WORKSPACE/out"
-            if EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out" && [ -f "$GITHUB_WORKSPACE/out/Image" ]; then
-              write_build_info "V3 Core (C-Sysctl + V2 Full Kconfig)" "$CPATCHES"
+            if run_evonix_build; then
+              write_build_info "V3 Core (${BBR_VER} + C-Sysctl + V2 Full Kconfig)" "$CPATCHES"
             else
-              echo "=== Attempt 2 rejected by Kleaf; Attempt 3: GKI-Safe Tweaks (Clean C) ==="
+              echo "=== Attempt 3: GKI-Safe Tweaks (Clean C) ==="
               revert_c_patches
               apply_gki_safe_kconfig
-              rm -rf "$GITHUB_WORKSPACE/out"
-              if EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out" && [ -f "$GITHUB_WORKSPACE/out/Image" ]; then
-                write_build_info "GKI-Safe Tweaks (BBR+FQ_CODEL+MGLRU+exFAT+WireGuard)" "Reverted (Stock)"
+              if run_evonix_build; then
+                write_build_info "GKI-Safe Tweaks (${BBR_VER}+FQ_CODEL+MGLRU+exFAT+WireGuard)" "Reverted (Stock)"
               else
-                echo "=== Attempt 3 rejected by Kleaf; Attempt 4: Clean EVONIX Rootless Base ==="
+                echo "=== Attempt 4: Clean EVONIX Rootless Base ==="
                 revert_c_patches
-                cp "${CFG}.orig" "$CFG"
-                rm -rf "$GITHUB_WORKSPACE/out"
-                EVONIX_JOBS="$(nproc)" ./build-evonix.sh "$GITHUB_WORKSPACE/out"
-                [ -f "$GITHUB_WORKSPACE/out/Image" ]
+                cp "/tmp/evonix_orig/cfg.orig" "$CFG"
+                run_evonix_build
                 write_build_info "Clean EVONIX Rootless Base" "Reverted (Stock)"
               fi
             fi
@@ -316,6 +427,7 @@ jobs:
           KNAME: ${{ inputs.kernel_name }}
         run: |
           SAFE_NAME=$(echo "$KNAME" | tr -cd 'A-Za-z0-9._-')
+          [ -n "$SAFE_NAME" ] || SAFE_NAME="Balram-V3-BBRv3"
           FLASHER="$GITHUB_WORKSPACE/flasher"
           mkdir -p "$FLASHER/META-INF/com/google/android"
 
@@ -440,9 +552,8 @@ jobs:
       - name: Upload kernel zip and Image
         uses: actions/upload-artifact@v4
         with:
-          name: EVONIX-Rodin-Rootless-64bit-V3
+          name: EVONIX-Rodin-Rootless-64bit-V3-BBRv3
           path: |
             *-Rodin-Rootless-64bit.zip
             out/Image
             out/build-info.txt
-            
