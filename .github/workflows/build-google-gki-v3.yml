@@ -1,4 +1,4 @@
-name: Build Google Latest GKI V3 (Rodin)
+name: Build Google Latest GKI V3.2 KMI-Safe (Rodin)
 
 on:
   workflow_dispatch:
@@ -7,6 +7,14 @@ on:
         description: 'Apna custom kernel naam (bina space ke, jaise Balram-GKI-V3)'
         required: true
         default: 'Balram-GKI-V3'
+      kconfig_profile:
+        description: 'Kconfig profile (kmi_safe_bbr = sirf BBR; pure_stock_gki = 100% stock KMI)'
+        required: true
+        type: choice
+        default: 'kmi_safe_bbr'
+        options:
+          - kmi_safe_bbr
+          - pure_stock_gki
       force_build:
         description: 'Naya Google commit na hone par bhi force rebuild karo'
         required: false
@@ -25,8 +33,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORCE_BUILD: ${{ inputs.force_build }}
+          KPROFILE: ${{ inputs.kconfig_profile }}
         run: |
-          WORKFLOW_REV="V3.1"
+          WORKFLOW_REV="V3.2-${KPROFILE}"
           echo "WORKFLOW_REV=${WORKFLOW_REV}" >> "$GITHUB_ENV"
           echo "SKIP_BUILD=false" >> "$GITHUB_ENV"
 
@@ -43,7 +52,6 @@ jobs:
 
           if echo "$LAST_BODY" | grep -q "GKI_SHA=${UPSTREAM_SHA}" && echo "$LAST_BODY" | grep -q "WorkflowRev=${WORKFLOW_REV}"; then
             echo "Google GKI commit ${UPSTREAM_SHA} is already built with ${WORKFLOW_REV}. Skipping duplicate build."
-            echo "Tip: Force rebuild karne ke liye 'force_build' checkbox tick karke run karo."
             echo "SKIP_BUILD=true" >> "$GITHUB_ENV"
           else
             echo "New Google GKI commit or updated workflow revision detected. Proceeding with build."
@@ -83,15 +91,15 @@ jobs:
           echo "GKI_VER=${GKI_VER}" >> "$GITHUB_ENV"
           echo "Synced Google GKI Linux ${GKI_VER} (${GKI_SHA}, ${GKI_DATE})"
 
-          # Reclaim disk space and remove dangling .git symlinks before Bazel runs
           rm -rf .repo
           find "$HOME/gki-workspace" -maxdepth 4 -name ".git" -type l -delete
           df -h
 
-      - name: Configure and Build Google Latest GKI (V3.1 Rootless with Fallback)
+      - name: Configure and Build Google Latest GKI (V3.2 KMI-Safe Rootless)
         if: env.SKIP_BUILD != 'true'
         env:
           KNAME: ${{ inputs.kernel_name }}
+          KPROFILE: ${{ inputs.kconfig_profile }}
         run: |
           cd "$HOME/gki-workspace"
           SAFE_USER=$(echo "$KNAME" | tr -cd 'A-Za-z0-9._-' | cut -c1-32)
@@ -102,7 +110,6 @@ jobs:
           [ -f "$CFG" ] || { echo "ERROR: $CFG not found"; exit 1; }
           cp "$CFG" "${CFG}.orig"
 
-          # Backup Kleaf build files and mkcompile_h before patching
           python3 - << 'PYDEF'
           import glob, os, shutil
 
@@ -122,12 +129,11 @@ jobs:
             python3 - << 'PYDIS'
           import glob, os, re
 
-          bzl_files = [
+          for path in [
               "common/BUILD.bazel",
               "build/kernel/kleaf/common_kernels.bzl",
               "build/kernel/kleaf/impl/common_kernels.bzl",
-          ]
-          for path in bzl_files:
+          ]:
               if not os.path.isfile(path):
                   continue
               with open(path, "r", encoding="utf-8", errors="ignore") as fh:
@@ -140,7 +146,6 @@ jobs:
               if new_text != text:
                   with open(path, "w", encoding="utf-8") as fh:
                       fh.write(new_text)
-                  print("Disabled check_defconfig in:", path)
 
           for path in glob.glob("common/build.config*"):
               if not os.path.isfile(path) or path.endswith(".orig"):
@@ -156,8 +161,24 @@ jobs:
               if new_text != text:
                   with open(path, "w", encoding="utf-8") as fh:
                       fh.write(new_text)
-                  print("Commented check_defconfig in:", path)
           PYDIS
+          }
+
+          restore_build_files() {
+            python3 - << 'PYRES'
+          import glob, os, shutil
+
+          candidates = [
+              "common/BUILD.bazel",
+              "build/kernel/kleaf/common_kernels.bzl",
+              "build/kernel/kleaf/impl/common_kernels.bzl",
+          ] + glob.glob("common/build.config*")
+
+          for path in candidates:
+              orig = path + ".orig"
+              if os.path.isfile(orig):
+                  shutil.copy2(orig, path)
+          PYRES
           }
 
           apply_kmi_safe_identity() {
@@ -168,18 +189,15 @@ jobs:
           user = os.environ.get("SAFE_USER", "Balram-GKI-V3")
           host = "rodin"
           if not os.path.isfile(path):
-              print("mkcompile_h not found; skipping build identity tag")
               raise SystemExit(0)
 
           with open(path, "r", encoding="utf-8", errors="ignore") as fh:
               text = fh.read()
 
-          new_text = text
-          # Format 1: Linux 6.6 heredoc (#define LINUX_COMPILE_BY "...")
           new_text = re.sub(
               r'^(#define\s+LINUX_COMPILE_BY\s+).*$',
               rf'\g<1>"{user}"',
-              new_text,
+              text,
               flags=re.MULTILINE,
           )
           new_text = re.sub(
@@ -188,7 +206,6 @@ jobs:
               new_text,
               flags=re.MULTILINE,
           )
-          # Format 2: Legacy echo \#define LINUX_COMPILE_BY \"...\"
           if new_text == text:
               new_text = re.sub(
                   r'^(\s*echo\s+\\?#define\s+LINUX_COMPILE_BY\s+).*$',
@@ -207,51 +224,17 @@ jobs:
               with open(path, "w", encoding="utf-8") as fh:
                   fh.write(new_text)
               print(f"Applied KMI-safe build identity: {user}@{host}")
-          else:
-              print("mkcompile_h pattern unchanged; keeping stock identity")
           PYID
           }
 
-          restore_build_files() {
-            python3 - << 'PYRES'
-          import glob, os, shutil
-
-          candidates = [
-              "common/BUILD.bazel",
-              "build/kernel/kleaf/common_kernels.bzl",
-              "build/kernel/kleaf/impl/common_kernels.bzl",
-              "common/scripts/mkcompile_h",
-          ] + glob.glob("common/build.config*")
-
-          for path in candidates:
-              orig = path + ".orig"
-              if os.path.isfile(orig):
-                  shutil.copy2(orig, path)
-          PYRES
-          }
-
-          BBR_VER="BBRv1 (Google Android 15 6.6)"
-          if [ -f "common/net/ipv4/tcp_bbr.c" ]; then
-            if grep -qiE "bbr_v3|BBR_VERSION.*3|bbr_fast_path|bbr_ecn_thresh" common/net/ipv4/tcp_bbr.c; then
-              BBR_VER="BBRv3 (upstream Google source)"
-            elif grep -qiE "bbr_v2|BBR_VERSION.*2" common/net/ipv4/tcp_bbr.c; then
-              BBR_VER="BBRv2 (upstream Google source)"
-            fi
-          fi
-          echo "Detected BBR source: $BBR_VER"
-
           C_TARGETS="common/net/ipv4/tcp_ipv4.c common/mm/vmscan.c common/mm/page-writeback.c common/mm/swap.c common/mm/vmstat.c"
           for f in $C_TARGETS; do
-            if [ -f "$f" ]; then
-              cp "$f" "${f}.orig"
-            fi
+            [ -f "$f" ] && cp "$f" "${f}.orig"
           done
 
           revert_c_patches() {
             for f in $C_TARGETS; do
-              if [ -f "${f}.orig" ]; then
-                cp "${f}.orig" "$f"
-              fi
+              [ -f "${f}.orig" ] && cp "${f}.orig" "$f"
             done
           }
 
@@ -295,12 +278,6 @@ jobs:
                r"\g<1>2\g<2>"),
           ])
 
-          # Report if tcp_tw_reuse is already stock 2 (loopback-safe default)
-          if os.path.exists("common/net/ipv4/tcp_ipv4.c") and "tcp_tw_reuse=2" not in applied:
-              with open("common/net/ipv4/tcp_ipv4.c", "r", encoding="utf-8", errors="ignore") as fh:
-                  if re.search(r"net->ipv4\.sysctl_tcp_tw_reuse\s*=\s*2\s*;", fh.read()):
-                      applied.append("tcp_tw_reuse=2(stock)")
-
           patch_file("common/mm/vmscan.c", [
               ("vfs_cache_pressure=60",
                r"(int\s+sysctl_vfs_cache_pressure\s*=\s*)100(\s*;)",
@@ -335,120 +312,18 @@ jobs:
           PYEOF
           }
 
-          apply_kconfig_lines() {
+          apply_minimal_bbr_kconfig() {
             cp "${CFG}.orig" "$CFG"
-            sed -i \
-              '/CONFIG_DEFAULT_CUBIC/d; /CONFIG_DEFAULT_BBR/d; /CONFIG_DEFAULT_TCP_CONG/d; /CONFIG_NET_SCH_DEFAULT/d; /CONFIG_DEFAULT_FQ/d; /CONFIG_DEFAULT_FQ_CODEL/d; /CONFIG_DEFAULT_NET_SCH/d; /CONFIG_WQ_POWER_EFFICIENT_DEFAULT/d' \
-              "$CFG"
-            for entry in "$@"; do
+            sed -i '/CONFIG_DEFAULT_CUBIC/d; /CONFIG_DEFAULT_BBR/d; /CONFIG_DEFAULT_TCP_CONG/d' "$CFG"
+            for entry in \
+              'CONFIG_TCP_CONG_ADVANCED=y' \
+              'CONFIG_TCP_CONG_BBR=y' \
+              'CONFIG_DEFAULT_BBR=y' \
+              'CONFIG_DEFAULT_TCP_CONG="bbr"'; do
               key="${entry%%=*}"
               sed -i "/^${key}=/d; /^# ${key} is not set$/d" "$CFG"
               printf '%s\n' "$entry" >> "$CFG"
             done
-          }
-
-          apply_v3_plus_kconfig() {
-            apply_kconfig_lines \
-              'CONFIG_TCP_CONG_ADVANCED=y' \
-              'CONFIG_TCP_CONG_BBR=y' \
-              'CONFIG_DEFAULT_BBR=y' \
-              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
-              'CONFIG_NET_SCH_FQ=y' \
-              'CONFIG_NET_SCH_FQ_CODEL=y' \
-              'CONFIG_NET_SCH_CAKE=y' \
-              'CONFIG_NET_SCH_DEFAULT=y' \
-              'CONFIG_DEFAULT_FQ=y' \
-              'CONFIG_DEFAULT_NET_SCH="fq"' \
-              'CONFIG_LRU_GEN=y' \
-              'CONFIG_LRU_GEN_ENABLED=y' \
-              'CONFIG_CRYPTO_LZ4=y' \
-              'CONFIG_CRYPTO_ZSTD=y' \
-              'CONFIG_ZRAM_MULTI_COMP=y' \
-              'CONFIG_ZRAM_WRITEBACK=y' \
-              'CONFIG_ZRAM_MEMORY_TRACKING=y' \
-              'CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y' \
-              'CONFIG_CPU_IDLE_GOV_TEO=y' \
-              'CONFIG_MQ_IOSCHED_KYBER=y' \
-              'CONFIG_F2FS_FS_COMPRESSION=y' \
-              'CONFIG_F2FS_FS_LZ4=y' \
-              'CONFIG_F2FS_FS_ZSTD=y' \
-              'CONFIG_EXFAT_FS=y' \
-              'CONFIG_NTFS3_FS=y' \
-              'CONFIG_ISO9660_FS=y' \
-              'CONFIG_UDF_FS=y' \
-              'CONFIG_USB_RTL8152=y' \
-              'CONFIG_USB_NET_AX88179_178A=y' \
-              'CONFIG_SND_USB_AUDIO=y' \
-              'CONFIG_MEDIA_USB_SUPPORT=y' \
-              'CONFIG_USB_VIDEO_CLASS=y' \
-              'CONFIG_USB_ACM=y' \
-              'CONFIG_USB_SERIAL=y' \
-              'CONFIG_USB_SERIAL_CH341=y' \
-              'CONFIG_USB_SERIAL_CP210X=y' \
-              'CONFIG_USB_SERIAL_FTDI_SIO=y' \
-              'CONFIG_HID_LOGITECH_DJ=y' \
-              'CONFIG_HID_LOGITECH_HIDPP=y' \
-              'CONFIG_INPUT_JOYSTICK=y' \
-              'CONFIG_NEW_LEDS=y' \
-              'CONFIG_LEDS_CLASS=y' \
-              'CONFIG_LEDS_CLASS_MULTICOLOR=y' \
-              'CONFIG_HID_SONY=y' \
-              'CONFIG_HID_PLAYSTATION=y' \
-              'CONFIG_HID_MICROSOFT=y' \
-              'CONFIG_HID_NINTENDO=y' \
-              'CONFIG_JOYSTICK_XPAD=y' \
-              'CONFIG_WIREGUARD=y'
-          }
-
-          apply_v2_full_kconfig() {
-            apply_kconfig_lines \
-              'CONFIG_TCP_CONG_ADVANCED=y' \
-              'CONFIG_TCP_CONG_BBR=y' \
-              'CONFIG_DEFAULT_BBR=y' \
-              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
-              'CONFIG_NET_SCH_FQ=y' \
-              'CONFIG_NET_SCH_FQ_CODEL=y' \
-              'CONFIG_NET_SCH_DEFAULT=y' \
-              'CONFIG_DEFAULT_FQ=y' \
-              'CONFIG_DEFAULT_NET_SCH="fq"' \
-              'CONFIG_LRU_GEN=y' \
-              'CONFIG_LRU_GEN_ENABLED=y' \
-              'CONFIG_CRYPTO_LZ4=y' \
-              'CONFIG_CRYPTO_ZSTD=y' \
-              'CONFIG_ZRAM_MULTI_COMP=y' \
-              'CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y' \
-              'CONFIG_CPU_IDLE_GOV_TEO=y' \
-              'CONFIG_MQ_IOSCHED_KYBER=y' \
-              'CONFIG_EXFAT_FS=y' \
-              'CONFIG_NTFS3_FS=y' \
-              'CONFIG_USB_RTL8152=y' \
-              'CONFIG_USB_NET_AX88179_178A=y' \
-              'CONFIG_INPUT_JOYSTICK=y' \
-              'CONFIG_NEW_LEDS=y' \
-              'CONFIG_LEDS_CLASS=y' \
-              'CONFIG_LEDS_CLASS_MULTICOLOR=y' \
-              'CONFIG_HID_SONY=y' \
-              'CONFIG_HID_PLAYSTATION=y' \
-              'CONFIG_HID_MICROSOFT=y' \
-              'CONFIG_HID_NINTENDO=y' \
-              'CONFIG_JOYSTICK_XPAD=y' \
-              'CONFIG_WIREGUARD=y'
-          }
-
-          apply_gki_safe_kconfig() {
-            apply_kconfig_lines \
-              'CONFIG_TCP_CONG_ADVANCED=y' \
-              'CONFIG_TCP_CONG_BBR=y' \
-              'CONFIG_DEFAULT_BBR=y' \
-              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
-              'CONFIG_NET_SCH_FQ=y' \
-              'CONFIG_NET_SCH_FQ_CODEL=y' \
-              'CONFIG_LRU_GEN=y' \
-              'CONFIG_LRU_GEN_ENABLED=y' \
-              'CONFIG_CRYPTO_LZ4=y' \
-              'CONFIG_CRYPTO_ZSTD=y' \
-              'CONFIG_EXFAT_FS=y' \
-              'CONFIG_WIREGUARD=y'
           }
 
           run_kleaf_build() {
@@ -470,40 +345,33 @@ jobs:
               echo "Build Identity: ${SAFE_USER}@rodin"
               echo "Image Banner: ${UNAME_STR}"
               echo "Profile: ${PROFILE_NAME}"
-              echo "BBR Source: ${BBR_VER}"
               echo "Rootless Sysctl Defaults: ${CPATCH_INFO}"
             } > "$GITHUB_WORKSPACE/out/build-info.txt"
           }
 
-          disable_defconfig_check
           apply_kmi_safe_identity
-
-          echo "=== Attempt 1: Google GKI V3.1 Ultimate (C-Sysctl+Swap/VMStat + V3.1 Full Kconfig) ==="
           apply_c_sysctl_defaults
           CPATCHES=$(cat /tmp/c-patches.txt 2>/dev/null || echo "None")
-          apply_v3_plus_kconfig
-          if run_kleaf_build; then
-            write_build_info "Google GKI V3.1 Ultimate (C-Sysctl+Swap/VMStat + BBR/FQ/CAKE + ZRAM-Track/WB + TEO/Kyber + F2FS/ISO/UDF + USB-LAN/DAC/UVC/ACM/Serial/Logitech)" "$CPATCHES"
-          else
-            echo "=== Attempt 1 failed; Attempt 2: Google GKI V3.1 Core (C-Sysctl+Swap/VMStat + V2 Proven Kconfig) ==="
-            apply_v2_full_kconfig
+
+          if [ "$KPROFILE" = "kmi_safe_bbr" ]; then
+            echo "=== Attempt 1: V3.2 KMI-Safe Minimal BBR + C-Sysctl (No Bloat Kconfigs) ==="
+            disable_defconfig_check
+            apply_minimal_bbr_kconfig
             if run_kleaf_build; then
-              write_build_info "Google GKI V3.1 Core (C-Sysctl+Swap/VMStat + V2 Full Kconfig)" "$CPATCHES"
+              write_build_info "Google GKI V3.2 KMI-Safe (Minimal BBR + C-Sysctl)" "$CPATCHES"
             else
-              echo "=== Attempt 2 failed; Attempt 3: Google GKI-Safe Tweaks (Clean C) ==="
-              revert_c_patches
-              apply_gki_safe_kconfig
-              if run_kleaf_build; then
-                write_build_info "Google GKI-Safe Tweaks (BBR+FQ_CODEL+MGLRU+exFAT+WireGuard)" "Reverted (Stock)"
-              else
-                echo "=== Attempt 3 failed; Attempt 4: Clean Official Google GKI 6.6 Base ==="
-                revert_c_patches
-                restore_build_files
-                cp "${CFG}.orig" "$CFG"
-                run_kleaf_build
-                write_build_info "Clean Official Google GKI 6.6 Base" "Reverted (Stock)"
-              fi
+              echo "=== Attempt 1 failed; Fallback: 100% Pure Stock gki_defconfig + C-Sysctl ==="
+              restore_build_files
+              cp "${CFG}.orig" "$CFG"
+              run_kleaf_build
+              write_build_info "Google GKI V3.2 Pure Stock KMI + C-Sysctl" "$CPATCHES"
             fi
+          else
+            echo "=== Building 100% Pure Stock gki_defconfig + C-Sysctl (Zero KMI Drift) ==="
+            restore_build_files
+            cp "${CFG}.orig" "$CFG"
+            run_kleaf_build
+            write_build_info "Google GKI V3.2 Pure Stock KMI + C-Sysctl" "$CPATCHES"
           fi
           cat "$GITHUB_WORKSPACE/out/build-info.txt"
 
@@ -552,7 +420,7 @@ jobs:
           mkdir -p "$WORKDIR" || abort "Failed to create $WORKDIR"
 
           ui_print "========================================="
-          ui_print " __KNAME__ Google GKI Rootless (rodin)"
+          ui_print " __KNAME__ Google GKI V3.2 KMI-Safe"
           ui_print "========================================="
 
           ui_print "- Extracting 64-bit magiskboot & Image..."
@@ -634,7 +502,7 @@ jobs:
           sed -i "s/__KNAME__/${SAFE_NAME}/g" "$FLASHER/META-INF/com/google/android/update-binary"
           chmod 755 "$FLASHER/META-INF/com/google/android/update-binary"
 
-          ZIP_PATH="$GITHUB_WORKSPACE/${SAFE_NAME}-Linux-${GKI_VER}-Rodin-Rootless-64bit.zip"
+          ZIP_PATH="$GITHUB_WORKSPACE/${SAFE_NAME}-Linux-${GKI_VER}-Rodin-V3.2-KMI-Safe.zip"
           cd "$FLASHER"
           zip -r9 "$ZIP_PATH" .
           echo "ZIP_PATH=${ZIP_PATH}" >> "$GITHUB_ENV"
@@ -643,9 +511,9 @@ jobs:
         if: env.SKIP_BUILD != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: Google-GKI-Rodin-Rootless-64bit-V3.1
+          name: Google-GKI-Rodin-Rootless-64bit-V3.2
           path: |
-            *-Rodin-Rootless-64bit.zip
+            *-Rodin-V3.2-KMI-Safe.zip
             out/Image
             out/build-info.txt
 
@@ -656,7 +524,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="gki-${GKI_VER}-${GKI_SHA}-r${{ github.run_number }}"
-          TITLE="${SAFE_NAME} — Linux ${GKI_VER} (Rootless GKI)"
+          TITLE="${SAFE_NAME} — Linux ${GKI_VER} (V3.2 KMI-Safe)"
           gh release create "$TAG" \
             "$ZIP_PATH" \
             "$GITHUB_WORKSPACE/out/Image" \
